@@ -18,10 +18,29 @@ def unique(values: List[str]) -> List[str]:
     seen, result = set(), []
     for value in values:
         cleaned = value.strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
+        key = cleaned.casefold()
+        if cleaned and key not in seen:
+            seen.add(key)
             result.append(cleaned)
     return result
+
+
+def proposed_backend_queries(expansion: Dict[str, Any], backend: str) -> List[str]:
+    values: List[str] = []
+    direct = expansion.get("database_queries", {})
+    if isinstance(direct, dict) and isinstance(direct.get(backend), list):
+        values.extend(str(value) for value in direct[backend])
+    for item in expansion.get("queries", []):
+        if not isinstance(item, dict):
+            continue
+        backend_values = item.get("backend_queries", {})
+        if isinstance(backend_values, dict) and backend_values.get(backend):
+            value = backend_values[backend]
+            if isinstance(value, list):
+                values.extend(str(part) for part in value)
+            else:
+                values.append(str(value))
+    return values
 
 
 def expand(request: Dict[str, Any], runtime: LLMRuntime) -> Dict[str, Any]:
@@ -44,10 +63,18 @@ def expand(request: Dict[str, Any], runtime: LLMRuntime) -> Dict[str, Any]:
         additions = [item.get("query", "") for item in expansion.get("queries", []) if isinstance(item, dict)]
         bucket["queries"] = unique(bucket["queries"] + additions)[:12]
         bucket["preferred_domains"] = unique(bucket.get("preferred_domains", []) + expansion.get("preferred_domains", []))[:12]
+        for backend in ("pubmed", "europe_pmc", "crossref", "openalex"):
+            current = bucket["database_queries"].get(backend, [])
+            proposed = proposed_backend_queries(expansion, backend)
+            # Generic additions remain useful if no backend-specific syntax was proposed.
+            # Keep the three deterministic breadth guards first, then give one
+            # default execution slot to scenario-specific LLM syntax before
+            # falling back to the remaining portable queries.
+            bucket["database_queries"][backend] = unique(current[:3] + proposed + additions + current[3:])[:16]
         bucket["llm_query_rationales"] = [item for item in expansion.get("queries", []) if isinstance(item, dict) and item.get("query")]
         bucket["exclusion_terms"] = unique(expansion.get("exclusion_terms", []))[:12]
     route = runtime.route("search_planning")
-    plan["plan_version"] = "2.0"
+    plan["plan_version"] = "2.1"
     plan["llm_expansion"] = {
         "provider": route["provider_name"],
         "model": route["model"],

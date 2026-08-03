@@ -54,11 +54,14 @@ Use peer-reviewed papers sparingly:
 
 Call discovery coverage-complete, not exhaustive, when:
 
-1. every applicable required bucket has a current source or a documented gap;
-2. two successive eligible sources add no new clinical-core field or rule;
-3. every candidate clinical-core field has provenance;
-4. supersession and license checks are recorded;
-5. remaining disagreements are represented in the conflict log.
+1. the discovery floor in `search-execution.md` has been met, or every shortfall is documented after query broadening;
+2. every applicable required bucket has a current source or a documented gap;
+3. two successive eligible sources add no new clinical-core field or rule;
+4. every candidate clinical-core field has provenance;
+5. supersession and license checks are recorded;
+6. remaining disagreements are represented in the conflict log.
+
+Do not apply the two-source saturation rule to the first few hand-selected sources. Candidate discovery, deduplication, title/abstract screening, official-domain searching, and citation chasing must occur first. Candidate counts are recall metrics; they are not retention quotas and do not weaken the paper limits below.
 
 ## Source hygiene
 

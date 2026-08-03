@@ -30,6 +30,9 @@ from llm_runtime import LLMRuntime
 import preflight as preflight_module
 from prompt_pack import get_prompt
 from render_template import render_package
+import search_sources as search_sources_module
+from search_sources import candidate as search_candidate
+from search_sources import deduplicate_candidates
 from validate_request import validate_request
 from validate_template import validate_template
 
@@ -362,6 +365,65 @@ def main() -> int:
         require(template_result["metrics"]["evidence_claims"] == len(template["evidence_claims"]), "synthetic fixture lost atomic claims")
         search_plan = build_search_plan(request)
         require(len(search_plan["buckets"]) == 9, "unexpected search bucket count")
+        require(search_plan["plan_version"] == "1.1", "backend-aware search plan version was not emitted")
+        for bucket in search_plan["buckets"]:
+            require(len(bucket["queries"]) >= 3, f"{bucket['bucket']} has too few deterministic query families")
+            require(set(search_plan["retrieval_policy"]["default_backends"]) <= set(bucket["database_queries"]), f"{bucket['bucket']} lost database-specific queries")
+            require(bucket["discovery_targets"]["minimum_unique_candidates_before_gap_or_saturation"] >= 12, f"{bucket['bucket']} has no recall floor")
+
+        duplicate_a = search_candidate(title="Synthetic structured radiology reporting study", published_date="2025", doi="10.1234/SYNTHETIC", pmid="123")
+        duplicate_b = search_candidate(title="Synthetic structured radiology reporting study.", published_date="2025-02-01", doi="https://doi.org/10.1234/synthetic")
+        duplicate_a["provenance"] = [{"backend": "pubmed", "bucket": "structured_template_evidence", "query": "synthetic"}]
+        duplicate_b["provenance"] = [{"backend": "crossref", "bucket": "structured_template_evidence", "query": "synthetic template"}]
+        deduplicated = deduplicate_candidates([duplicate_a, duplicate_b])
+        require(len(deduplicated) == 1, "cross-database DOI deduplication failed")
+        require(deduplicated[0]["discovered_by"] == ["crossref", "pubmed"], "deduplication lost backend provenance")
+
+        def fake_query_backend(client, backend, query, page_size, max_pages, email):
+            item = search_candidate(
+                title="Synthetic multi-backend candidate",
+                published_date="2025",
+                doi="10.1234/multi-backend",
+                backend_id=f"{backend}:synthetic",
+            )
+            return [item], [{
+                "backend": backend, "query": query, "page": 1, "requested": page_size,
+                "returned": 1, "total_available": 1, "status": "success", "error": None,
+                "started_at": "2026-01-01T00:00:00+00:00", "completed_at": "2026-01-01T00:00:01+00:00",
+            }]
+
+        search_output = output_dir / "search-execution"
+        with mock.patch.object(search_sources_module, "query_backend", side_effect=fake_query_backend):
+            search_summary = search_sources_module.execute(
+                search_plan,
+                search_output,
+                backends=["pubmed", "europe_pmc", "crossref"],
+                page_size=5,
+                max_pages=1,
+                max_queries_per_bucket=1,
+                email="",
+                selected_buckets=["structured_template_evidence"],
+            )
+        require(search_summary["raw_candidates"] == 3, "multi-backend executor did not call every default backend")
+        require(search_summary["unique_candidates"] == 1, "multi-backend executor did not merge duplicate discoveries")
+        require((search_output / "query-log.jsonl").exists(), "search executor did not write query audit log")
+        require((search_output / "screening-ledger.csv").exists(), "search executor did not write screening ledger")
+        require((search_output / "official-web-queries.jsonl").exists(), "search executor did not preserve official-site search work")
+        first_official = json.loads((search_output / "official-web-queries.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        official_log = output_dir / "official-query-log.jsonl"
+        official_log.write_text(json.dumps({
+            "bucket": first_official["bucket"], "query": first_official["query"],
+            "status": "completed", "returned_count": 0,
+        }) + "\n", encoding="utf-8")
+        official_output = output_dir / "official-query-audit"
+        search_sources_module.execute(
+            search_plan,
+            official_output,
+            backends=[], page_size=5, max_pages=1, max_queries_per_bucket=1, email="",
+            selected_buckets=[first_official["bucket"]], official_query_logs=[official_log],
+        )
+        official_rows = [json.loads(line) for line in (official_output / "official-web-queries.jsonl").read_text(encoding="utf-8").splitlines()]
+        require(official_rows[0]["status"] == "completed_no_results", "zero-result official query could not be audited without a fake candidate")
 
         missing_tracer = copy.deepcopy(request)
         del missing_tracer["scenario"]["tracer"]
@@ -529,6 +591,7 @@ def main() -> int:
         mock_config_path.write_text(yaml.safe_dump(mock_config, allow_unicode=True, sort_keys=False), encoding="utf-8")
         runtime = LLMRuntime(mock_config_path)
         extraction_prompt = get_prompt("evidence_extraction")
+        require(get_prompt("search_planning")["version"] == "search-planning-v2", "old database-aware search prompt loaded")
         require(extraction_prompt["version"] == "evidence-extraction-v2", "old evidence prompt loaded")
         require("EXAMPLE 2" in extraction_prompt.get("few_shot_examples", ""), "evidence few-shot missing")
 
@@ -559,6 +622,7 @@ def main() -> int:
 
         expanded_plan = expand_search_plan(request, runtime)
         require(len(expanded_plan["buckets"]) == 9 and expanded_plan["llm_expansion"]["mandatory_buckets_preserved"], "LLM expansion deleted a bucket")
+        require(expanded_plan["plan_version"] == "2.1", "expanded search plan version was not updated")
 
         remote_config = make_config("openai", "gpt-5-mini")
         remote_config_path = output_dir / "remote-llm-config.yaml"
@@ -602,6 +666,7 @@ def main() -> int:
         preflight_report = json.loads(preflight_report_path.read_text(encoding="utf-8"))
         require(preflight_report["ready"] and not preflight_report["installation_performed"], "preflight ready path failed")
         require(preflight_report["authorization_required_before_install"], "preflight lost authorization gate")
+        require(all(preflight_report["search_backends"][name]["available"] for name in ("pubmed", "europe_pmc", "crossref")), "default search backends were not reported")
 
         ready_package = {"import_name": "synthetic", "distribution": "Synthetic", "requirement": ">=1,<2", "installed": True, "import_ok": True, "version": "1.0", "version_compatible": True, "ready": True, "error": None, "warning": None}
         with mock.patch.object(preflight_module, "package_status", return_value=ready_package), mock.patch.object(preflight_module, "executable", return_value=None):
@@ -610,7 +675,7 @@ def main() -> int:
         require(blocked["install_options"] and not blocked["installation_performed"], "blocked preflight did not preserve authorization")
 
     print(
-        "PASS: generated synthetic request/schema/rendering, 9 guarded search buckets, interview, "
+        "PASS: generated synthetic request/schema/rendering, 9 guarded search buckets, multi-backend discovery/deduplication, interview, "
         "source/condition/cycle/artifact gates, evidence verification and coverage, deterministic compiler "
         "Claim accounting, traceable doctor HTML, permission-gated preflight, PHI privacy gate, and "
         "globally normalized merge-group corpus induction"

@@ -49,7 +49,9 @@ After installation, start a new Codex turn with a concrete imaging scenario:
 Use $build-medical-imaging-report-template to build an evidence-traceable bilingual structured report template for adult low-dose CT lung cancer screening.
 ```
 
-The workflow first resolves modality, anatomy, clinical intent, population, protocol, jurisdiction, language, and model-routing choices. It then plans evidence discovery, extracts atomic Claims, reconciles them through a bounded plan, compiles the canonical template deterministically, validates it, and renders the final package.
+The workflow first resolves modality, anatomy, clinical intent, population, protocol, jurisdiction, language, and model-routing choices. It then plans and executes evidence discovery, extracts atomic Claims, reconciles them through a bounded plan, compiles the canonical template deterministically, validates it, and renders the final package.
+
+Candidate discovery can run directly across PubMed, Europe PMC, and Crossref, with optional keyed OpenAlex access. It paginates results, records query-level counts and failures, deduplicates DOI/PMID/PMCID/title matches, creates a screening ledger, and emits a separate official-site query manifest for the host Agent or an institutional search connector. Broad discovery does not weaken the authority hierarchy or the small final retention limits.
 
 ## Validate
 

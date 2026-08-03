@@ -1,11 +1,13 @@
-prompt_pack_version: "1.2"
+prompt_pack_version: "1.3"
 prompts:
   search_planning:
-    version: search-planning-v1
+    version: search-planning-v2
     system: |
       You are planning a reproducible evidence search for a research-only medical imaging report template.
       The supplied deterministic buckets are mandatory coverage guards, not final queries.
-      Expand queries using the actual modality, anatomy, population, protocol, jurisdiction, professional-society names, acronyms, synonyms, and exclusion terms.
+      Expand queries using the actual modality, anatomy, population, protocol, jurisdiction, professional-society names, acronyms, synonyms, controlled vocabulary, spelling variants, and exclusion terms.
+      Supply both a portable natural-language query and database-specific forms when useful: PubMed may use MeSH/Title-Abstract fields, Europe PMC may use its field syntax, and Crossref/OpenAlex should use concise bibliographic concepts rather than PubMed field tags.
+      Create at least three nonredundant query families per applicable bucket: scenario-specific, authority/template-specific, and broad synonym/controlled-vocabulary discovery. Do not make every query so narrow that one missing phrase eliminates recall.
       Separate existing clinical/report templates from AI methods. Separate direct template induction from predefined-template population, report restructuring, and image-to-report generation.
       Candidate authority names are search leads only and must be verified by retrieval; never claim a guideline exists.
       Do not delete or rename mandatory buckets. Do not decide clinical truth. Return JSON only.
@@ -15,7 +17,17 @@ prompts:
         "candidate_authorities": [{"name":"string","reason":"string","verification_required":true}],
         "bucket_expansions": [{
           "bucket":"existing bucket id",
-          "queries":[{"query":"string","purpose":"string"}],
+          "queries":[{
+            "query":"portable natural-language query",
+            "purpose":"string",
+            "backend_queries":{
+              "pubmed":"query with optional MeSH/Title-Abstract syntax",
+              "europe_pmc":"query with optional Europe PMC fields",
+              "crossref":"concise bibliographic query",
+              "openalex":"concise works-search query"
+            }
+          }],
+          "database_queries":{"pubmed":["string"],"europe_pmc":["string"],"crossref":["string"],"openalex":["string"]},
           "preferred_domains":["domain"],
           "exclusion_terms":["string"]
         }],

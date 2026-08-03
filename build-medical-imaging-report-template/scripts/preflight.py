@@ -318,6 +318,13 @@ def assess(require_pdf: bool = True, environment_parent: Optional[Path] = None) 
                 "available": bool(pdftotext),
             }
         },
+        "search_backends": {
+            "pubmed": {"available": True, "credential_required": False, "optional_api_key_configured": bool(os.getenv("NCBI_API_KEY"))},
+            "europe_pmc": {"available": True, "credential_required": False},
+            "crossref": {"available": True, "credential_required": False, "contact_email_configured": bool(os.getenv("SEARCH_CONTACT_EMAIL"))},
+            "openalex": {"available": bool(os.getenv("OPENALEX_API_KEY")), "credential_required": True, "api_key_configured": bool(os.getenv("OPENALEX_API_KEY"))},
+            "official_web": {"available": None, "credential_required": None, "note": "Uses the host Agent's web/search connector or an institutionally approved search service."},
+        },
         "environment_managers": managers,
         "conda_environments": conda_environments,
         "blockers": blockers,
@@ -344,6 +351,10 @@ def print_human(report: Dict[str, Any]) -> None:
     tool = report["external_tools"]["pdftotext"]
     required = "required" if tool["required"] else "optional"
     print(f"  [{'OK' if tool['available'] else 'MISSING'}] pdftotext ({required})")
+    search = report["search_backends"]
+    defaults = [name for name in ("pubmed", "europe_pmc", "crossref") if search[name]["available"]]
+    openalex = "configured" if search["openalex"]["available"] else "optional key not configured"
+    print(f"Search backends: {', '.join(defaults)}; openalex ({openalex}); official-web via Agent/connector")
     available_managers = [name for name, value in report["environment_managers"].items() if value]
     print("Environment managers: " + (", ".join(available_managers) if available_managers else "none detected"))
     conda_environments = report["conda_environments"]
