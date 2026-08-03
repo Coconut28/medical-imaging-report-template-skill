@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/build-medical-imaging-report-template/request.schema.json",
+  "title": "Medical imaging report template build request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "scenario", "localization", "output", "policies"],
+  "properties": {
+    "schema_version": {"enum": ["1.0", "1.1"]},
+    "scenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modality", "anatomy", "clinical_intent", "patient_population"],
+      "properties": {
+        "modality": {
+          "type": "string",
+          "enum": ["XR", "CT", "MRI", "US", "PET", "SPECT", "PET_CT", "PET_MRI", "SPECT_CT", "DXA", "FLUOROSCOPY", "OTHER"]
+        },
+        "anatomy": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "clinical_intent": {"type": "string", "minLength": 1},
+        "tracer": {"type": "string", "minLength": 1},
+        "protocol": {"type": "string", "minLength": 1},
+        "disease_context": {"type": "string", "minLength": 1},
+        "examination_phase": {"type": "string", "minLength": 1},
+        "patient_population": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["age_group"],
+          "properties": {
+            "age_group": {"enum": ["fetal", "neonatal", "pediatric", "adult", "mixed"]},
+            "sex": {"enum": ["female", "male", "all"]},
+            "inclusion": {"type": "array", "items": {"type": "string"}},
+            "exclusion": {"type": "array", "items": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "template_architecture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["strategy", "ui_presentation"],
+      "properties": {
+        "strategy": {"enum": ["single_base_with_conditional_modules", "scenario_specific", "template_family"]},
+        "ui_presentation": {"enum": ["dynamic_progressive_disclosure", "static_full_form", "both"]},
+        "profiles": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "rationale": {"type": "string"}
+      }
+    },
+    "corpus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["availability", "intended_use", "privacy_status"],
+      "properties": {
+        "availability": {"enum": ["none", "sample_available", "full_corpus_available", "unknown"]},
+        "intended_use": {"enum": ["none", "coverage_audit", "synonym_discovery", "template_induction"]},
+        "privacy_status": {"enum": ["deidentified", "contains_phi", "unknown"]},
+        "paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "notes": {"type": "string"}
+      }
+    },
+    "llm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {"enum": ["agent_default", "single_provider", "per_task"]},
+        "provider": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1},
+        "task_routes": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provider", "model"],
+            "properties": {
+              "provider": {"type": "string", "minLength": 1},
+              "model": {"type": "string", "minLength": 1}
+            }
+          }
+        }
+      },
+      "allOf": [
+        {"if": {"properties": {"mode": {"const": "single_provider"}}}, "then": {"required": ["provider", "model"]}},
+        {"if": {"properties": {"mode": {"const": "per_task"}}}, "then": {"required": ["task_routes"]}}
+      ]
+    },
+    "interview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state_file", "confirmed"],
+      "properties": {
+        "state_file": {"type": "string", "minLength": 1},
+        "confirmed": {"type": "boolean"}
+      }
+    },
+    "localization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseline", "overlays", "output_languages"],
+      "properties": {
+        "baseline": {"const": "international"},
+        "overlays": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+        "output_languages": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]+)*$"}
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["structured_formats", "human_formats"],
+      "properties": {
+        "structured_formats": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"enum": ["yaml", "json"]}
+        },
+        "human_formats": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"enum": ["markdown", "csv"]}
+        }
+      }
+    },
+    "policies": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["include_research_extensions", "management_recommendations"],
+      "properties": {
+        "include_research_extensions": {"type": "boolean"},
+        "management_recommendations": {"enum": ["exclude", "sourced_only", "all_evidence_tiers"]},
+        "evidence_cutoff_date": {"type": "string", "format": "date"},
+        "assumption_mode": {"enum": ["strict", "assumption_allowed"]}
+      }
+    }
+  }
+}

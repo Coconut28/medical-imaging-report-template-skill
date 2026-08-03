@@ -1,0 +1,15 @@
+.DS_Store
+**/.DS_Store
+**/__pycache__/
+**/*.py[cod]
+**/.venv*
+**/.env
+
+# Runtime configuration and generated logs
+**/llm-config.yaml
+**/llm-calls.jsonl
+**/environment-report.json
+
+# Local generated output is not part of the published Skill
+/adult-lung-cancer-screening-ldct-template/
+/build-medical-imaging-report-template/assets/examples/

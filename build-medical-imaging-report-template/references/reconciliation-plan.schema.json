@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/build-medical-imaging-report-template/reconciliation-plan.schema.json",
+  "title": "Evidence reconciliation plan for deterministic template compilation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["plan_version", "template_metadata", "sections", "fields", "conflicts", "dropped_claims"],
+  "$defs": {
+    "localizedText": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {"type": "string", "minLength": 1}
+    },
+    "valueItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "display"],
+      "properties": {
+        "code": {"type": "string"},
+        "display": {"$ref": "#/$defs/localizedText"},
+        "system": {"type": "string"},
+        "version": {"type": "string"}
+      }
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["quantity_kind"],
+      "properties": {
+        "quantity_kind": {"type": "string", "minLength": 1},
+        "canonical_unit": {"type": "string", "minLength": 1},
+        "method": {"type": "string"},
+        "reference_curve_required": {"type": "boolean"},
+        "gestational_age_dependent": {"type": "boolean"},
+        "percentile_supported": {"type": "boolean"},
+        "repeatability": {"enum": ["single", "left_right", "multi_lesion", "multi_instance"]}
+      }
+    }
+  },
+  "properties": {
+    "plan_version": {"const": "1.0"},
+    "template_metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "license"],
+      "properties": {
+        "template_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+        "title": {"$ref": "#/$defs/localizedText"},
+        "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+        "license": {"type": "string", "minLength": 1},
+        "notes": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "sections": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "order", "labels"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+          "order": {"type": "integer", "minimum": 1},
+          "labels": {"$ref": "#/$defs/localizedText"},
+          "description": {"$ref": "#/$defs/localizedText"}
+        }
+      }
+    },
+    "fields": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "section_id", "claim_ids", "labels", "definition", "data_type", "usage_class", "requiredness", "cardinality", "allowed_states", "rendering"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"},
+          "section_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+          "parent_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"},
+          "claim_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+          "labels": {"$ref": "#/$defs/localizedText"},
+          "definition": {"$ref": "#/$defs/localizedText"},
+          "data_type": {"enum": ["string", "text", "integer", "decimal", "boolean", "date", "datetime", "code", "quantity", "choice", "multichoice", "object", "array"]},
+          "usage_class": {"enum": ["clinical_core", "research_extension", "workflow_metadata"]},
+          "requiredness": {"enum": ["required", "recommended", "conditional", "optional", "prohibited"]},
+          "condition": {"type": "string", "minLength": 1},
+          "cardinality": {"type": "string", "pattern": "^(0|1)\\.\\.(1|\\*)$"},
+          "unit": {"type": "string", "minLength": 1},
+          "anatomy_path": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+          "laterality": {"enum": ["none", "left_right", "bilateral", "instance_specific"]},
+          "allowed_states": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {"enum": ["present", "absent", "indeterminate", "not_assessed", "not_applicable", "unknown", "measured", "reported"]}
+          },
+          "value_set": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/valueItem"}},
+          "measurement": {"$ref": "#/$defs/measurement"},
+          "localization_status": {"enum": ["aligned", "extended", "divergent", "unverified"]},
+          "research_context": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["task", "maturity"],
+            "properties": {
+              "task": {"type": "string", "minLength": 1},
+              "maturity": {"enum": ["exploratory", "validated", "established"]},
+              "cohort": {"type": "string"}
+            }
+          },
+          "rendering": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["style"],
+            "properties": {
+              "style": {"enum": ["line", "paragraph", "table", "hidden"]},
+              "sentence_templates": {"$ref": "#/$defs/localizedText"}
+            }
+          },
+          "notes": {"$ref": "#/$defs/localizedText"}
+        }
+      }
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["conflict_id", "field_ids", "claim_ids", "issue", "resolution", "rationale"],
+        "properties": {
+          "conflict_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+          "field_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+          "claim_ids": {"type": "array", "minItems": 2, "uniqueItems": true, "items": {"type": "string"}},
+          "issue": {"type": "string", "minLength": 1},
+          "resolution": {"enum": ["selected", "conditional_variants", "retained_both", "unresolved"]},
+          "rationale": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "dropped_claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["claim_id", "reason"],
+        "properties": {
+          "claim_id": {"type": "string"},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  }
+}

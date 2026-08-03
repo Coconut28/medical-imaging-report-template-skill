@@ -1,0 +1,86 @@
+registry_version: "1.0"
+verified_at: "2026-08-03"
+providers:
+  openai:
+    protocol: openai_chat_completions
+    base_url: https://api.openai.com/v1
+    chat_path: /chat/completions
+    token_parameter: max_completion_tokens
+    models: [gpt-5.2, gpt-5-mini]
+    api_key_env: OPENAI_API_KEY
+    remote: true
+    documentation: https://platform.openai.com/docs/api-reference/chat/create
+
+  anthropic:
+    protocol: anthropic_messages
+    base_url: https://api.anthropic.com
+    chat_path: /v1/messages
+    models: [claude-opus-5, claude-sonnet-5, claude-haiku-4-5]
+    api_key_env: ANTHROPIC_API_KEY
+    remote: true
+    anthropic_version: "2023-06-01"
+    documentation: https://platform.claude.com/docs/en/api/messages/create
+
+  google_gemini:
+    protocol: openai_chat_completions
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    chat_path: /chat/completions
+    token_parameter: max_tokens
+    models: [gemini-3.6-flash]
+    api_key_env: GEMINI_API_KEY
+    remote: true
+    documentation: https://ai.google.dev/gemini-api/docs/openai
+
+  deepseek:
+    protocol: openai_chat_completions
+    base_url: https://api.deepseek.com
+    chat_path: /chat/completions
+    token_parameter: max_tokens
+    models: [deepseek-v4-pro, deepseek-v4-flash]
+    api_key_env: DEEPSEEK_API_KEY
+    remote: true
+    documentation: https://api-docs.deepseek.com/zh-cn/guides/reasoning_model
+
+  qwen_dashscope:
+    protocol: openai_chat_completions
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    chat_path: /chat/completions
+    token_parameter: max_tokens
+    models: [qwen-plus]
+    api_key_env: DASHSCOPE_API_KEY
+    remote: true
+    documentation: https://help.aliyun.com/zh/model-studio/first-api-call-to-qwen
+    notes: Regional or workspace endpoints may differ; override base_url in llm-config.yaml when required.
+
+  ollama:
+    protocol: openai_chat_completions
+    base_url: http://localhost:11434/v1
+    chat_path: /chat/completions
+    token_parameter: max_tokens
+    models: [gpt-oss:20b]
+    api_key_env: OLLAMA_API_KEY
+    api_key_optional: true
+    api_key_default: ollama
+    remote: false
+    documentation: https://docs.ollama.com/api/openai-compatibility
+
+  vllm:
+    protocol: openai_chat_completions
+    base_url: http://localhost:8000/v1
+    chat_path: /chat/completions
+    token_parameter: max_tokens
+    models: [local-model]
+    api_key_env: VLLM_API_KEY
+    api_key_optional: true
+    api_key_default: local
+    remote: false
+    documentation: https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html
+
+  mock:
+    protocol: mock
+    base_url: mock://local
+    models: [deterministic-test]
+    api_key_env: MOCK_API_KEY
+    api_key_optional: true
+    remote: false
+    documentation: local-test-provider

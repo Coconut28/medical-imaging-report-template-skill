@@ -1,0 +1,42 @@
+config_version: "1.0"
+registry_path: provider-registry.yaml
+default_route:
+  provider: openai
+  model: gpt-5.2
+tasks:
+  search_planning:
+    provider: openai
+    model: gpt-5.2
+  evidence_extraction:
+    provider: anthropic
+    model: claude-sonnet-5
+  evidence_coverage_audit:
+    provider: openai
+    model: gpt-5.2
+  evidence_verification:
+    provider: anthropic
+    model: claude-opus-5
+  evidence_reconciliation:
+    provider: anthropic
+    model: claude-opus-5
+  observation_extraction:
+    provider: deepseek
+    model: deepseek-v4-flash
+  concept_normalization:
+    provider: google_gemini
+    model: gemini-3.6-flash
+  global_concept_normalization:
+    provider: anthropic
+    model: claude-opus-5
+privacy:
+  public_sources_remote_allowed: true
+  clinical_corpus_remote_policy: deidentified_only
+logging:
+  log_path: llm-calls.jsonl
+  store_prompt_text: false
+  store_response_text: false
+generation:
+  temperature: 0
+  max_tokens: 8192
+  timeout_seconds: 180
+  max_retries: 3

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/build-medical-imaging-report-template/llm-config.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["config_version", "registry_path", "default_route", "tasks", "privacy", "logging", "generation"],
+  "$defs": {
+    "route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model"],
+      "properties": {
+        "provider": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1},
+        "base_url": {"type": "string", "minLength": 1}
+      }
+    }
+  },
+  "properties": {
+    "config_version": {"const": "1.0"},
+    "registry_path": {"type": "string", "minLength": 1},
+    "default_route": {"$ref": "#/$defs/route"},
+    "tasks": {
+      "type": "object",
+      "additionalProperties": {"$ref": "#/$defs/route"},
+      "properties": {
+        "search_planning": {"$ref": "#/$defs/route"},
+        "evidence_extraction": {"$ref": "#/$defs/route"},
+        "evidence_coverage_audit": {"$ref": "#/$defs/route"},
+        "evidence_verification": {"$ref": "#/$defs/route"},
+        "evidence_reconciliation": {"$ref": "#/$defs/route"},
+        "observation_extraction": {"$ref": "#/$defs/route"},
+        "concept_normalization": {"$ref": "#/$defs/route"},
+        "global_concept_normalization": {"$ref": "#/$defs/route"}
+      }
+    },
+    "privacy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["public_sources_remote_allowed", "clinical_corpus_remote_policy"],
+      "properties": {
+        "public_sources_remote_allowed": {"type": "boolean"},
+        "clinical_corpus_remote_policy": {"enum": ["deny", "deidentified_only", "allow"]}
+      }
+    },
+    "logging": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["log_path", "store_prompt_text", "store_response_text"],
+      "properties": {
+        "log_path": {"type": "string", "minLength": 1},
+        "store_prompt_text": {"type": "boolean"},
+        "store_response_text": {"type": "boolean"}
+      }
+    },
+    "generation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["temperature", "max_tokens", "timeout_seconds", "max_retries"],
+      "properties": {
+        "temperature": {"type": "number", "minimum": 0, "maximum": 2},
+        "max_tokens": {"type": "integer", "minimum": 1},
+        "timeout_seconds": {"type": "integer", "minimum": 1},
+        "max_retries": {"type": "integer", "minimum": 1}
+      }
+    }
+  }
+}

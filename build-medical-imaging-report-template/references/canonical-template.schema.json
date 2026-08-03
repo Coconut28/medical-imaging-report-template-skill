@@ -1,0 +1,305 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/build-medical-imaging-report-template/canonical-template.schema.json",
+  "title": "Canonical medical imaging report template",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "template_metadata", "scenario", "languages", "sections", "sources", "conflicts", "quality"],
+  "$defs": {
+    "localizedText": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {"type": "string", "minLength": 1}
+    },
+    "sourceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_id", "support"],
+      "properties": {
+        "source_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+        "support": {"enum": ["required", "recommended", "definition", "value_set", "measurement", "workflow", "localization", "research"]},
+        "locator": {"type": "string"},
+        "note": {"type": "string"}
+      }
+    },
+    "sourceArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_id", "source_id", "artifact_type", "local_path", "retrieval_status", "captured_at"],
+      "properties": {
+        "artifact_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+        "source_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+        "artifact_type": {"enum": ["original_pdf", "full_text_html", "supplement", "official_web_snapshot", "derived_markdown", "search_capture", "clinical_corpus"]},
+        "local_path": {"type": "string", "minLength": 1},
+        "retrieval_status": {"enum": ["provided", "downloaded", "derived", "unavailable"]},
+        "captured_at": {"type": "string", "format": "date"},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "license_note": {"type": "string"},
+        "notes": {"type": "string"}
+      }
+    },
+    "evidenceClaim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["claim_id", "source_id", "artifact_id", "locator", "claim_type", "target_ids", "requirement_level", "extraction_mode", "paraphrase", "confidence", "review_status"],
+      "properties": {
+        "claim_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+        "source_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+        "artifact_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+        "locator": {"type": "string", "minLength": 1},
+        "claim_type": {"enum": ["section_requirement", "field_requirement", "definition", "value_set", "measurement", "conditional_rule", "recommendation", "localization", "research_candidate"]},
+        "scenario_scope": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean", "array"]}},
+        "target_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+        "requirement_level": {"enum": ["required", "recommended", "conditional", "optional", "descriptive"]},
+        "extraction_mode": {"enum": ["explicit", "inferred"]},
+        "paraphrase": {"type": "string", "minLength": 1},
+        "evidence_excerpt": {"type": "string", "maxLength": 500},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "review_status": {"enum": ["unreviewed", "model_checked", "human_verified", "rejected"]},
+        "notes": {"type": "string"}
+      }
+    },
+    "activationRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["when", "effect", "source_refs"],
+      "properties": {
+        "when": {"type": "string", "minLength": 1},
+        "effect": {"enum": ["include", "require", "prohibit"]},
+        "rationale": {"type": "string"},
+        "source_refs": {"type": "array", "items": {"$ref": "#/$defs/sourceRef"}}
+      }
+    },
+    "measurementSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["quantity_kind"],
+      "properties": {
+        "quantity_kind": {"type": "string", "minLength": 1},
+        "canonical_unit": {"type": "string", "minLength": 1},
+        "method": {"type": "string"},
+        "reference_curve_required": {"type": "boolean"},
+        "gestational_age_dependent": {"type": "boolean"},
+        "percentile_supported": {"type": "boolean"},
+        "repeatability": {"enum": ["single", "left_right", "multi_lesion", "multi_instance"]}
+      }
+    },
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "labels", "definition", "data_type", "usage_class", "requiredness", "cardinality", "allowed_states", "source_refs", "rendering"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"},
+        "labels": {"$ref": "#/$defs/localizedText"},
+        "definition": {"$ref": "#/$defs/localizedText"},
+        "data_type": {"enum": ["string", "text", "integer", "decimal", "boolean", "date", "datetime", "code", "quantity", "choice", "multichoice", "object", "array"]},
+        "usage_class": {"enum": ["clinical_core", "research_extension", "workflow_metadata"]},
+        "requiredness": {"enum": ["required", "recommended", "conditional", "optional", "prohibited"]},
+        "condition": {"type": "string", "minLength": 1},
+        "cardinality": {"type": "string", "pattern": "^(0|1)\\.\\.(1|\\*)$"},
+        "unit": {"type": "string", "minLength": 1},
+        "anatomy_path": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "laterality": {"enum": ["none", "left_right", "bilateral", "instance_specific"]},
+        "allowed_states": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"enum": ["present", "absent", "indeterminate", "not_assessed", "not_applicable", "unknown", "measured", "reported"]}
+        },
+        "value_set": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "display"],
+            "properties": {
+              "code": {"type": "string"},
+              "display": {"$ref": "#/$defs/localizedText"},
+              "system": {"type": "string"},
+              "version": {"type": "string"}
+            }
+          }
+        },
+        "terminology": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["system", "code", "display", "verification_status"],
+            "properties": {
+              "system": {"type": "string"},
+              "code": {"type": "string"},
+              "display": {"type": "string"},
+              "version": {"type": "string"},
+              "verification_status": {"enum": ["verified", "unverified"]}
+            }
+          }
+        },
+        "source_refs": {"type": "array", "items": {"$ref": "#/$defs/sourceRef"}},
+        "evidence_claim_refs": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+        "activation_rules": {"type": "array", "items": {"$ref": "#/$defs/activationRule"}},
+        "measurement": {"$ref": "#/$defs/measurementSpec"},
+        "components": {"type": "array", "items": {"$ref": "#/$defs/field"}},
+        "localization_status": {"enum": ["aligned", "extended", "divergent", "unverified"]},
+        "research_context": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["task", "maturity"],
+          "properties": {
+            "task": {"type": "string", "minLength": 1},
+            "maturity": {"enum": ["exploratory", "validated", "established"]},
+            "cohort": {"type": "string"}
+          }
+        },
+        "rendering": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["style"],
+          "properties": {
+            "style": {"enum": ["line", "paragraph", "table", "hidden"]},
+            "sentence_templates": {"$ref": "#/$defs/localizedText"}
+          }
+        },
+        "notes": {"$ref": "#/$defs/localizedText"}
+      }
+    }
+  },
+  "properties": {
+    "schema_version": {"enum": ["1.0", "2.0"]},
+    "template_metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["template_id", "title", "version", "status", "purpose", "created_at", "disclaimer", "license"],
+      "properties": {
+        "template_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+        "title": {"$ref": "#/$defs/localizedText"},
+        "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+        "status": {"enum": ["draft", "candidate", "reviewed", "retired"]},
+        "purpose": {"const": "research_only"},
+        "created_at": {"type": "string", "format": "date"},
+        "updated_at": {"type": "string", "format": "date"},
+        "disclaimer": {"$ref": "#/$defs/localizedText"},
+        "license": {"type": "string", "minLength": 1}
+      }
+    },
+    "scenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modality", "anatomy", "clinical_intent", "patient_population"],
+      "properties": {
+        "modality": {"type": "string"},
+        "anatomy": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+        "clinical_intent": {"type": "string"},
+        "tracer": {"type": "string"},
+        "protocol": {"type": "string"},
+        "disease_context": {"type": "string"},
+        "examination_phase": {"type": "string"},
+        "patient_population": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["age_group"],
+          "properties": {
+            "age_group": {"type": "string"},
+            "sex": {"type": "string"},
+            "inclusion": {"type": "array", "items": {"type": "string"}},
+            "exclusion": {"type": "array", "items": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "languages": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]+)*$"}
+    },
+    "sections": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "order", "labels", "fields"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+          "order": {"type": "integer", "minimum": 1},
+          "labels": {"$ref": "#/$defs/localizedText"},
+          "description": {"$ref": "#/$defs/localizedText"},
+          "fields": {"type": "array", "items": {"$ref": "#/$defs/field"}}
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_id", "title", "organization", "source_type", "authority_tier", "jurisdiction", "publication_date", "url", "access_date", "status", "license_status", "language"],
+        "properties": {
+          "source_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+          "title": {"type": "string", "minLength": 1},
+          "organization": {"type": "string", "minLength": 1},
+          "source_type": {"enum": ["regulation", "quality_standard", "reporting_system", "society_guideline", "procedure_standard", "disease_guideline", "terminology_standard", "interoperability_standard", "peer_reviewed_study", "local_template", "expert_opinion"]},
+          "authority_tier": {"enum": ["A", "B", "C", "D", "E", "F", "G"]},
+          "jurisdiction": {"type": "string"},
+          "publication_date": {"type": "string", "format": "date"},
+          "version": {"type": "string"},
+          "url": {"type": "string", "format": "uri"},
+          "doi": {"type": "string"},
+          "access_date": {"type": "string", "format": "date"},
+          "status": {"enum": ["current", "superseded", "unknown"]},
+          "license_status": {"enum": ["permitted", "restricted", "citation_only", "unknown"]},
+          "language": {"type": "string"},
+          "notes": {"type": "string"}
+        }
+      }
+    },
+    "source_artifacts": {"type": "array", "items": {"$ref": "#/$defs/sourceArtifact"}},
+    "evidence_claims": {"type": "array", "items": {"$ref": "#/$defs/evidenceClaim"}},
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["conflict_id", "field_ids", "source_refs", "issue", "resolution", "rationale"],
+        "properties": {
+          "conflict_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+          "field_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+          "claim_ids": {"type": "array", "minItems": 2, "uniqueItems": true, "items": {"type": "string"}},
+          "source_refs": {"type": "array", "minItems": 2, "uniqueItems": true, "items": {"type": "string"}},
+          "issue": {"type": "string", "minLength": 1},
+          "resolution": {"enum": ["selected", "conditional_variants", "retained_both", "unresolved"]},
+          "rationale": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_bucket_coverage", "unresolved_conflicts", "validation_status", "clinical_review"],
+      "properties": {
+        "source_bucket_coverage": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {"enum": ["covered", "gap_documented", "not_applicable"]}
+        },
+        "unresolved_conflicts": {"type": "integer", "minimum": 0},
+        "validation_status": {"enum": ["draft", "passed", "failed"]},
+        "clinical_review": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["required", "status"],
+          "properties": {
+            "required": {"const": true},
+            "status": {"enum": ["pending", "completed"]},
+            "reviewer_role": {"type": "string"},
+            "review_date": {"type": "string", "format": "date"}
+          }
+        },
+        "notes": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  }
+}

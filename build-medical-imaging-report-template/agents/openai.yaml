@@ -1,0 +1,4 @@
+interface:
+  display_name: "Medical Imaging Report Template Builder"
+  short_description: "Build evidence-traceable bilingual imaging report templates"
+  default_prompt: "Use $build-medical-imaging-report-template to build an evidence-traceable bilingual structured report template for a specified medical imaging scenario."
