@@ -112,21 +112,28 @@ Read `assets/provider-registry.yaml`, `assets/llm-config.example.yaml`, and `ass
 
 ### 3. Build and execute a source plan
 
-Read `references/source-hierarchy.md` and search every applicable source bucket. Start with official international and jurisdictional sources, then use selected peer-reviewed studies only to fill gaps or define research extensions.
+Read `references/source-hierarchy.md` and `references/search-execution.md`, then search every applicable source bucket. Start with official international and jurisdictional sources, then use selected peer-reviewed studies only to fill gaps or define research extensions. Keep broad candidate discovery separate from the small set of sources retained for evidence extraction.
 
 The deterministic planner supplies mandatory coverage guards. The selected LLM then adds scenario synonyms, authority leads, targeted domains, exclusions, and nonredundant query variants, but cannot delete or rename a mandatory bucket:
 
 ```bash
 python scripts/build_search_plan.py request.yaml --output search-plan.base.json
 python scripts/expand_search_plan.py request.yaml --llm-config llm-config.yaml --output search-plan.json
+python scripts/search_sources.py search-plan.json \
+  --output-dir sources/<scenario>/search/discovery \
+  --email researcher@example.org
 ```
+
+The executor searches PubMed, Europe PMC, and Crossref by default, paginates results, records native hit counts and failures, and deduplicates candidates by DOI, PMID, PMCID, and normalized title/year. OpenAlex is optional and requires `OPENALEX_API_KEY`; `NCBI_API_KEY` is optional. Use `SEARCH_CONTACT_EMAIL` instead of `--email` when preferred. Never save API keys in configuration or output files.
+
+The executor also writes `official-web-queries.jsonl`. The host Agent must execute those queries with its available web/search connectors because professional-society sites, regulator portals, guideline libraries, and subscription databases do not expose one portable public API. Verify each candidate on its primary issuing page. Export those results, citation-chasing results, or institutional-library results as the JSONL contract in `references/search-execution.md` and import them with `--external-results` so they enter the same deduplication and audit trail. Import one outcome for every official query with `--official-query-log`, including completed zero-result searches and failures; never fabricate a candidate to close the discovery gate.
 
 Two buckets explicitly answer “search for existing templates or similar work”:
 
 - `structured_template_evidence`: existing professional, consensus, Delphi, multicenter, or implementation templates;
 - `ai_template_methods`: direct AI/LLM schema or template induction, separately labeled from template population, restructuring, and image-to-report generation.
 
-Do not treat LLM-proposed authority names as facts. Execute each query with the agent's available scholarly/web tools, verify candidates on official or primary pages, record screening decisions, and enforce the plan's paper limits and saturation stop rule.
+Do not treat LLM-proposed authority names as facts. Verify candidates on official or primary pages, record title/abstract/full-text screening decisions, and enforce the plan's paper limits. Do not assess saturation until the per-bucket candidate floor, three-backend attempt, official-domain pass, and backward/forward citation chasing requirements have been met or their shortfalls have been explicitly documented.
 
 Record title, issuing organization, publication date, version, jurisdiction, URL or DOI, access date, current/superseded status, source type, authority tier, language, and license status. Verify that a source has not been superseded.
 
@@ -137,7 +144,7 @@ sources/<scenario>/
 ├── source-index.yaml
 ├── primary/        # downloaded or user-provided originals
 ├── derived/        # page-located paraphrased evidence cards
-└── search/         # queries, screening decisions, and download failures
+└── search/         # query log, raw/deduplicated candidates, screening ledger, and download failures
 ```
 
 Download accessible originals. If an original cannot be downloaded, save a Markdown evidence card containing the exact query, bibliographic metadata, accessible abstract/full-text facts, URL, access date, download failure, and limitations. Never label an HTML error response as a PDF. Record SHA-256 hashes for saved originals.
