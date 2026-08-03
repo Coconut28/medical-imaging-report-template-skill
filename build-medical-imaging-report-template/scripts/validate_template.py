@@ -20,6 +20,46 @@ CONDITION_CLAUSE = re.compile(
     r"|(?P<unary>is present|is absent|is recorded|is true|is false)"
     r")\s*$"
 )
+ATOMIC_IDENTITY_CLAIM_TYPES = {
+    "field_requirement", "measurement", "research_candidate",
+}
+LEAF_REQUIRED_CLAIM_TYPES = {
+    "field_requirement", "measurement", "value_set", "conditional_rule", "research_candidate",
+}
+TYPE_ASSERTING_CLAIM_TYPES = LEAF_REQUIRED_CLAIM_TYPES | {"section_requirement"}
+CLAIM_TYPE_COMPATIBILITY = {
+    "string": {"string", "text", "code"},
+    "text": {"text", "string"},
+    "integer": {"integer"},
+    "decimal": {"decimal"},
+    "boolean": {"boolean"},
+    "date": {"date"},
+    "datetime": {"datetime"},
+    "code": {"code", "choice"},
+    "quantity": {"quantity"},
+    "choice": {"choice"},
+    "multichoice": {"multichoice"},
+    "object": {"object"},
+    "array": {"array"},
+}
+NARRATIVE_SUFFIXES = {
+    "summary", "impression", "recommendation", "recommendations", "history",
+    "indication", "clinical_question", "reason", "limitations", "comments",
+    "notes", "differential_diagnosis", "quality",
+}
+MEASUREMENT_OR_FACET = re.compile(
+    r"\b(?:measurement|diameter|width|length|thickness|circumference|size|volume|"
+    r"percentile|suv(?:max|mean|peak)?|signal|morphology|density|margin|laterality|"
+    r"location|composition|extent|relationship|enhancement|flow)\b|"
+    r"测量|直径|径线|宽度|长度|厚度|周长|大小|体积|百分位|摄取值|信号|形态|密度|"
+    r"边缘|侧别|位置|成分|范围|关系|强化|血流",
+    re.IGNORECASE,
+)
+NUMERIC_CONSTRAINT = re.compile(
+    r"(?:[<>≤≥]=?\s*\d|\d+(?:\.\d+)?\s*(?:-|–|—|to|至)\s*\d+(?:\.\d+)?\s*"
+    r"(?:mm|cm|mL|ml|%|SUV|g/mL)?|\d+(?:\.\d+)?\s*(?:mm|cm|mL|ml|%|g/mL))",
+    re.IGNORECASE,
+)
 
 
 def sha256(path: Path) -> str:
@@ -126,24 +166,130 @@ def all_fields(data: Dict[str, Any]) -> List[Tuple[str, Optional[str], int, Dict
     return rows
 
 
+def claim_identity(claim: Dict[str, Any]) -> Optional[str]:
+    if claim.get("claim_type") not in ATOMIC_IDENTITY_CLAIM_TYPES:
+        return None
+    field = str(claim.get("candidate_field", "")).strip().lower()
+    if not field:
+        return None
+    path = [str(item).strip().lower() for item in claim.get("candidate_path", []) if str(item).strip()]
+    return ".".join([*path, field])
+
+
+def semantic_key(value: Any) -> str:
+    return "".join(character for character in str(value).casefold() if character.isalnum())
+
+
+def value_item_supported(item: Dict[str, Any], allowed_values: Set[str]) -> bool:
+    variants = {
+        semantic_key(item.get("code", "")),
+        *(semantic_key(value) for value in item.get("display", {}).values()),
+    } - {""}
+    allowed = {semantic_key(value) for value in allowed_values} - {""}
+    return any(
+        variant == source
+        or (len(variant) >= 3 and variant in source)
+        or (len(source) >= 3 and source in variant)
+        for variant in variants
+        for source in allowed
+    )
+
+
+def compound_leaf_reasons(field: Dict[str, Any]) -> List[str]:
+    if field.get("components") or field.get("data_type") not in {"string", "text"}:
+        return []
+    texts = [str(value) for value in field.get("definition", {}).values()]
+    text = " ".join(texts)
+    suffix = field.get("id", "").split(".")[-1]
+    reasons: List[str] = []
+    if NUMERIC_CONSTRAINT.search(text):
+        reasons.append("numeric threshold/range or unit is embedded in free text")
+    facet_count = max(
+        (len({match.group(0).lower() for match in MEASUREMENT_OR_FACET.finditer(part)}) for part in texts),
+        default=0,
+    )
+    if facet_count >= 2 and suffix not in NARRATIVE_SUFFIXES:
+        reasons.append("multiple independently typed measurements/facets are enumerated in free text")
+    separators = max(
+        max((part.count("、") for part in texts), default=0),
+        max((part.count(";") for part in texts), default=0),
+        max((part.count("；") for part in texts), default=0),
+        max((part.count(",") for part in texts), default=0),
+        max((part.count("，") for part in texts), default=0),
+    )
+    if separators >= 2 and suffix not in NARRATIVE_SUFFIXES:
+        reasons.append("multiple reportable items are enumerated in one free-text leaf")
+    return reasons
+
+
+def schema_failure_granularity_diagnostics(data: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    try:
+        rows = all_fields(data)
+        fields = [field for _, _, _, field in rows if isinstance(field, dict) and field.get("id")]
+        leaf_fields = [field for field in fields if not field.get("components")]
+        compound = [field["id"] for field in leaf_fields if compound_leaf_reasons(field)]
+        metrics = {
+            "schema_version": data.get("schema_version"),
+            "fields": len(fields),
+            "leaf_fields": len(leaf_fields),
+            "max_field_depth": max((depth for _, _, depth, _ in rows), default=0),
+            "open_text_leaf_fields": sum(field.get("data_type") in {"string", "text"} for field in leaf_fields),
+            "compound_leaf_fields": len(compound),
+            "atomic_leaf_coverage": 0.0,
+        }
+        warnings = [
+            f"legacy granularity diagnostic: compound free-text leaf {field_id}"
+            for field_id in compound[:25]
+        ]
+        if len(compound) > 25:
+            warnings.append(f"legacy granularity diagnostic: {len(compound) - 25} additional compound leaves")
+        return metrics, warnings
+    except Exception as exc:
+        return {}, [f"granularity diagnostics unavailable until schema errors are fixed: {exc}"]
+
+
 def validate_template(data: Dict[str, Any], base_dir: Optional[Path] = None) -> Dict[str, Any]:
     errors = schema_errors(data, "canonical-template.schema.json")
     warnings: List[str] = []
     metrics: Dict[str, Any] = {}
 
     if errors:
+        metrics, diagnostic_warnings = schema_failure_granularity_diagnostics(data)
+        warnings.extend(diagnostic_warnings)
         return {"valid": False, "errors": errors, "warnings": warnings, "metrics": metrics}
 
     languages = data["languages"]
     sources = data["sources"]
     fields_with_sections = all_fields(data)
     fields = [field for _, _, _, field in fields_with_sections]
+    if not fields:
+        errors.append("template requires at least one field")
     source_by_id = {source["source_id"]: source for source in sources}
     field_by_id = {field["id"]: field for field in fields}
+    depth_by_id = {field["id"]: depth for _, _, depth, field in fields_with_sections}
     artifacts = data.get("source_artifacts", [])
     evidence_claims = data.get("evidence_claims", [])
     artifact_by_id = {artifact["artifact_id"]: artifact for artifact in artifacts}
     claim_by_id = {claim["claim_id"]: claim for claim in evidence_claims}
+    semantic_keys = ("candidate_path", "candidate_field", "data_type")
+    missing_semantics = {
+        claim["claim_id"]: [key for key in semantic_keys if key not in claim]
+        for claim in evidence_claims
+        if any(key not in claim for key in semantic_keys)
+    }
+    if missing_semantics:
+        preview = ", ".join(
+            f"{claim_id}({'+'.join(keys)})"
+            for claim_id, keys in list(sorted(missing_semantics.items()))[:10]
+        )
+        remainder = len(missing_semantics) - min(10, len(missing_semantics))
+        errors.append(
+            "atomic evidence claims require candidate_path, candidate_field, and data_type: "
+            + preview
+            + (f"; plus {remainder} more" if remainder else "")
+        )
+    container_ids = {field["id"] for field in fields if field.get("components")}
+    leaf_ids = set(field_by_id) - container_ids
     scenario_paths = leaf_paths(data["scenario"], "scenario")
     dependency_graph: Dict[str, Set[str]] = {field_id: set() for field_id in field_by_id}
 
@@ -204,6 +350,19 @@ def validate_template(data: Dict[str, Any], base_dir: Optional[Path] = None) -> 
                     errors.append(f"fields.{field_id}.condition: unknown dependency {reference}")
         if field["usage_class"] == "research_extension" and not field.get("research_context"):
             errors.append(f"fields.{field_id}: research extension requires research_context")
+        if field["data_type"] in {"choice", "multichoice"} and not field.get("value_set"):
+            errors.append(f"fields.{field_id}: {field['data_type']} requires an explicit evidence-backed value_set")
+        if field["data_type"] == "quantity":
+            measurement = field.get("measurement")
+            if not measurement:
+                errors.append(f"fields.{field_id}: quantity requires measurement metadata")
+            elif not (field.get("unit") or measurement.get("canonical_unit")):
+                errors.append(f"fields.{field_id}: quantity requires an explicit canonical unit")
+        if field["data_type"] in {"object", "array"} and not field.get("components"):
+            errors.append(f"fields.{field_id}: {field['data_type']} requires typed child components")
+        compound_reasons = compound_leaf_reasons(field)
+        for reason in compound_reasons:
+            errors.append(f"fields.{field_id}: {reason}; split the supported items into typed child fields")
         if field["usage_class"] == "clinical_core":
             active_core += 1
             if not refs:
@@ -213,11 +372,14 @@ def validate_template(data: Dict[str, Any], base_dir: Optional[Path] = None) -> 
             if data["schema_version"] == "2.0" and not claim_refs:
                 errors.append(f"fields.{field_id}: schema 2.0 clinical core requires evidence_claim_refs")
 
+        identities: Dict[str, List[str]] = {}
+        referenced_claims: List[Dict[str, Any]] = []
         for claim_id in claim_refs:
             claim = claim_by_id.get(claim_id)
             if not claim:
                 errors.append(f"fields.{field_id}: unknown evidence claim {claim_id}")
                 continue
+            referenced_claims.append(claim)
             if field_id not in claim["target_ids"]:
                 errors.append(
                     f"fields.{field_id}: evidence claim {claim_id} does not target this field"
@@ -229,6 +391,71 @@ def validate_template(data: Dict[str, Any], base_dir: Optional[Path] = None) -> 
             if field["usage_class"] == "clinical_core" and claim["review_status"] not in {"model_checked", "human_verified"}:
                 errors.append(
                     f"fields.{field_id}: claim {claim_id} must be model_checked or human_verified before supporting clinical core"
+                )
+            identity = claim_identity(claim)
+            if identity:
+                identities.setdefault(identity, []).append(claim_id)
+            claim_data_type = claim.get("data_type")
+            compatible = (
+                CLAIM_TYPE_COMPATIBILITY.get(claim_data_type)
+                if claim.get("claim_type") in TYPE_ASSERTING_CLAIM_TYPES
+                else None
+            )
+            if compatible and field["data_type"] not in compatible:
+                errors.append(
+                    f"fields.{field_id}: atomic claim {claim_id} has data_type {claim_data_type} "
+                    f"but target field uses {field['data_type']}"
+                )
+
+        if field_id in leaf_ids and len(identities) > 1:
+            details = ", ".join(
+                f"{identity} ({'/'.join(claim_ids)})"
+                for identity, claim_ids in sorted(identities.items())
+            )
+            errors.append(
+                f"fields.{field_id}: multiple atomic candidate identities were merged into one leaf: {details}"
+            )
+        if field["data_type"] in {"choice", "multichoice"} and field.get("value_set"):
+            supported_values = {
+                str(value).strip().lower()
+                for claim in referenced_claims
+                for value in claim.get("allowed_values", [])
+                if str(value).strip()
+            }
+            if not supported_values:
+                errors.append(
+                    f"fields.{field_id}: value_set has no atomic Claim with explicit allowed_values"
+                )
+            else:
+                unsupported = [
+                    item.get("code", "") for item in field["value_set"]
+                    if not value_item_supported(item, supported_values)
+                ]
+                if unsupported:
+                    errors.append(
+                        f"fields.{field_id}: value_set options lack atomic allowed_values support: "
+                        + ", ".join(map(str, unsupported))
+                    )
+        if field["data_type"] == "quantity":
+            field_unit = field.get("unit") or field.get("measurement", {}).get("canonical_unit", "")
+            claim_units = {
+                str(claim.get("unit", "")).strip().lower()
+                for claim in referenced_claims
+                if str(claim.get("unit", "")).strip()
+            }
+            if field_unit and str(field_unit).strip().lower() not in claim_units:
+                errors.append(
+                    f"fields.{field_id}: quantity unit {field_unit!r} is not supported by an atomic Claim unit"
+                )
+        if field["usage_class"] == "clinical_core" and field_id in leaf_ids:
+            atomic_support = [
+                claim for claim in referenced_claims
+                if claim.get("claim_type") in LEAF_REQUIRED_CLAIM_TYPES
+                and claim.get("data_type") not in {"object", "array", "unknown"}
+            ]
+            if not atomic_support:
+                errors.append(
+                    f"fields.{field_id}: clinical-core leaf requires at least one atomic report-content Claim"
                 )
 
         resolved_sources = []
@@ -306,6 +533,57 @@ def validate_template(data: Dict[str, Any], base_dir: Optional[Path] = None) -> 
                 errors.append(
                     f"evidence claim {claim['claim_id']}: unknown target {target_id}"
                 )
+        if claim.get("claim_type") in LEAF_REQUIRED_CLAIM_TYPES and claim.get("data_type") in {"string", "text"}:
+            claim_texts = {
+                key: str(claim[key])
+                for key in ("definition", "evidence_excerpt")
+                if claim.get(key)
+            }
+            if claim_texts:
+                claim_probe = {
+                    "id": "claim.atomic_candidate",
+                    "data_type": claim.get("data_type"),
+                    "definition": claim_texts,
+                }
+                for reason in compound_leaf_reasons(claim_probe):
+                    errors.append(
+                        f"evidence claim {claim['claim_id']}: {reason}; split the source content into atomic Claims"
+                    )
+
+    leaf_required_claims = [
+        claim for claim in evidence_claims
+        if claim.get("claim_type") in LEAF_REQUIRED_CLAIM_TYPES
+        and claim.get("data_type") not in {"object", "array", "unknown"}
+    ]
+    leaf_covered_claims = 0
+    for claim in leaf_required_claims:
+        leaf_targets = [target_id for target_id in claim["target_ids"] if target_id in leaf_ids]
+        if leaf_targets:
+            leaf_covered_claims += 1
+        else:
+            candidate = ".".join([*claim.get("candidate_path", []), claim.get("candidate_field", "")]).strip(".")
+            errors.append(
+                f"evidence claim {claim['claim_id']} ({candidate or 'unnamed candidate'}): "
+                "atomic report content must resolve to at least one typed leaf field"
+            )
+        candidate_tokens = {
+            semantic_key(token)
+            for item in claim.get("candidate_path", [])
+            for token in re.split(r"[._/\s-]+", str(item))
+            if semantic_key(token)
+        }
+        if len(candidate_tokens) >= 2:
+            for target_id in leaf_targets:
+                target_tokens = {
+                    semantic_key(token)
+                    for token in re.split(r"[._/\s-]+", target_id)
+                    if semantic_key(token)
+                }
+                if not candidate_tokens & target_tokens or depth_by_id.get(target_id, 0) == 0:
+                    errors.append(
+                        f"evidence claim {claim['claim_id']}: target {target_id} does not preserve "
+                        f"the candidate hierarchy {claim.get('candidate_path', [])}"
+                    )
 
     for source in sources:
         if source["status"] == "unknown":
@@ -338,6 +616,7 @@ def validate_template(data: Dict[str, Any], base_dir: Optional[Path] = None) -> 
         {
             "sections": len(data["sections"]),
             "fields": len(fields),
+            "leaf_fields": len(leaf_ids),
             "max_field_depth": max((depth for _, _, depth, _ in fields_with_sections), default=0),
             "clinical_core_fields": active_core,
             "clinical_core_source_coverage": (sourced_core / active_core if active_core else 1.0),
@@ -347,6 +626,16 @@ def validate_template(data: Dict[str, Any], base_dir: Optional[Path] = None) -> 
             "sources": len(sources),
             "source_artifacts": len(artifacts),
             "evidence_claims": len(evidence_claims),
+            "atomic_leaf_claims": len(leaf_required_claims),
+            "atomic_leaf_coverage": (
+                leaf_covered_claims / len(leaf_required_claims)
+                if leaf_required_claims else (1.0 if not leaf_ids else 0.0)
+            ),
+            "open_text_leaf_fields": sum(
+                field["id"] in leaf_ids and field["data_type"] in {"string", "text"}
+                for field in fields
+            ),
+            "compound_leaf_fields": sum(bool(compound_leaf_reasons(field)) for field in fields),
             "unresolved_conflicts": counted_unresolved,
             "languages": languages,
         }

@@ -105,6 +105,22 @@ def field_evidence_html(
             if url.startswith(("http://", "https://"))
             else f"<span>{source_title}</span>"
         )
+        candidate = ".".join([
+            *claim.get("candidate_path", []), claim.get("candidate_field", "")
+        ]).strip(".")
+        semantic_parts = [
+            item for item in (
+                f"candidate {candidate}" if candidate else "",
+                f"type {claim.get('data_type')}" if claim.get("data_type") else "",
+                f"unit {claim.get('unit')}" if claim.get("unit") else "",
+                f"values {', '.join(claim.get('allowed_values', []))}" if claim.get("allowed_values") else "",
+                f"threshold {claim.get('threshold')}" if claim.get("threshold") else "",
+            ) if item
+        ]
+        semantic_html = (
+            f'<div class="evidence-semantic">{h(" · ".join(semantic_parts))}</div>'
+            if semantic_parts else ""
+        )
         items.append(
             '<article class="evidence-card">'
             f'<div class="evidence-source">{source_link}</div>'
@@ -112,6 +128,7 @@ def field_evidence_html(
             f'{" · " + h(source.get("version")) if source.get("version") else ""}</div>'
             f'<div class="evidence-locator">{h(claim["locator"])}</div>'
             f'<p>{h(claim["paraphrase"])}</p>'
+            f'{semantic_html}'
             f'<div class="evidence-meta">Claim {h(claim_id)} · {h(claim["extraction_mode"])} · '
             f'{h(claim["review_status"])} · confidence {h(claim["confidence"])}</div>'
             '</article>'
@@ -349,6 +366,12 @@ def evidence_rows(data: Dict[str, Any]) -> List[Dict[str, Any]]:
                         "claim_id": claim_id,
                         "extraction_mode": claim["extraction_mode"],
                         "claim_type": claim["claim_type"],
+                        "candidate_path": " > ".join(claim.get("candidate_path", [])),
+                        "candidate_field": claim.get("candidate_field", ""),
+                        "claim_data_type": claim.get("data_type", ""),
+                        "claim_unit": claim.get("unit", ""),
+                        "claim_allowed_values": "|".join(claim.get("allowed_values", [])),
+                        "claim_threshold": claim.get("threshold", ""),
                         "source_id": source["source_id"],
                         "authority_tier": source["authority_tier"],
                         "source_type": source["source_type"],
@@ -372,6 +395,12 @@ def evidence_rows(data: Dict[str, Any]) -> List[Dict[str, Any]]:
                         "claim_id": "",
                         "extraction_mode": "",
                         "claim_type": "",
+                        "candidate_path": "",
+                        "candidate_field": "",
+                        "claim_data_type": "",
+                        "claim_unit": "",
+                        "claim_allowed_values": "",
+                        "claim_threshold": "",
                         "source_id": source["source_id"],
                         "authority_tier": source["authority_tier"],
                         "source_type": source["source_type"],
@@ -439,6 +468,12 @@ def render_package(
         "claim_id",
         "extraction_mode",
         "claim_type",
+        "candidate_path",
+        "candidate_field",
+        "claim_data_type",
+        "claim_unit",
+        "claim_allowed_values",
+        "claim_threshold",
         "source_id",
         "authority_tier",
         "source_type",

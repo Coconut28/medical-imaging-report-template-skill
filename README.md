@@ -51,6 +51,8 @@ Use $build-medical-imaging-report-template to build an evidence-traceable biling
 
 The workflow first resolves modality, anatomy, clinical intent, population, protocol, jurisdiction, language, and model-routing choices. It then plans and executes evidence discovery, extracts atomic Claims, reconciles them through a bounded plan, compiles the canonical template deterministically, validates it, and renders the final package.
 
+Release validation is schema-2.0-only. It rejects legacy source-only templates, compound free-text fields that hide enumerated anatomy or measurements, choices without value sets, quantities without units/measurement metadata, and atomic evidence that does not resolve to typed leaf fields.
+
 Candidate discovery can run directly across PubMed, Europe PMC, and Crossref, with optional keyed OpenAlex access. It paginates results, records query-level counts and failures, deduplicates DOI/PMID/PMCID/title matches, creates a screening ledger, and emits a separate official-site query manifest for the host Agent or an institutional search connector. Broad discovery does not weaken the authority hierarchy or the small final retention limits.
 
 ## Validate

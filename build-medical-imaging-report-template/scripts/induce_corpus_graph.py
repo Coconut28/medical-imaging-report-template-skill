@@ -370,30 +370,41 @@ def compile_template(request: Dict[str, Any], corpus_path: Path, fields: List[Di
         if isinstance(value, (str, int, float, bool, list))
     }
 
-    def new_claim(field_id: str, candidate: Dict[str, Any], claim_type: str = "research_candidate") -> str:
+    def new_claim(
+        field_id: str,
+        candidate: Dict[str, Any],
+        claim_type: str = "research_candidate",
+        data_type: str = "unknown",
+    ) -> str:
         claim_id = f"corpus.claim.{len(claims) + 1:06d}"
-        claims.append({"claim_id": claim_id, "source_id": source_id, "artifact_id": artifact_id, "locator": f"corpus support: {candidate['report_count']} reports", "claim_type": claim_type, "scenario_scope": scenario_scope, "target_ids": [field_id], "requirement_level": "descriptive", "extraction_mode": "inferred", "paraphrase": f"Corpus candidate retained with support {candidate['support']:.3f}, stability {candidate['bootstrap_stability']:.3f}, and MDL gain {candidate['mdl_gain']:.1f} bits.", "confidence": candidate["bootstrap_stability"], "review_status": "unreviewed"})
+        units = [unit for unit in candidate.get("units", []) if unit]
+        claims.append({"claim_id": claim_id, "source_id": source_id, "artifact_id": artifact_id, "locator": f"corpus support: {candidate['report_count']} reports", "claim_type": claim_type, "scenario_scope": scenario_scope, "target_ids": [field_id], "requirement_level": "descriptive", "extraction_mode": "inferred", "paraphrase": f"Corpus candidate retained with support {candidate['support']:.3f}, stability {candidate['bootstrap_stability']:.3f}, and MDL gain {candidate['mdl_gain']:.1f} bits.", "confidence": candidate["bootstrap_stability"], "review_status": "unreviewed", "candidate_path": candidate.get("anatomy_path", field_id.split(".")[:-1]), "candidate_field": candidate.get("merge_group", field_id.split(".")[-1]), "data_type": data_type, "cardinality": "0..1", "laterality": "unknown", "unit": units[0] if len(units) == 1 else "", "allowed_values": [str(value) for value in candidate.get("values", [])], "measurement_method": "", "reference_standard": "", "threshold": "", "activation_condition": "", "dependencies": [], "exclusions": [], "coverage_tags": ["field"]})
         return claim_id
 
     def make_leaf(candidate: Dict[str, Any]) -> Dict[str, Any]:
         parts = ["corpus", candidate["section"], *candidate["anatomy_path"], candidate["concept"], candidate["facet"], candidate["value_type"]]
         field_id = ".".join(slug(part) for part in parts)
-        data_type_map = {"quantity": "quantity", "boolean": "boolean", "date": "date", "code": "code", "categorical": "choice", "text": "text"}
+        units = [unit for unit in candidate["units"] if unit]
+        values = candidate["values"]
+        data_type_map = {"boolean": "boolean", "date": "date", "code": "code", "text": "text"}
         data_type = data_type_map.get(candidate["value_type"], "text")
+        if candidate["value_type"] == "quantity":
+            data_type = "quantity" if len(units) == 1 else "decimal"
+        elif candidate["value_type"] == "categorical":
+            data_type = "choice" if 1 < len(values) <= 20 else "text"
         condition = None
         edge = target_to_trigger.get(candidate["candidate_id"])
         if edge:
             trigger = field_by_candidate[edge["trigger_candidate_id"]]
             trigger_id = ".".join(slug(part) for part in ["corpus", trigger["section"], *trigger["anatomy_path"], trigger["concept"], trigger["facet"], trigger["value_type"]])
             condition = f"{trigger_id} is present"
-        claim_id = new_claim(field_id, candidate)
+        claim_id = new_claim(field_id, candidate, data_type=data_type)
         node: Dict[str, Any] = {"id": field_id, "labels": localized(f"{candidate['concept_label']} — {candidate['facet']}", languages), "definition": localized("Corpus-induced candidate field; requires evidence and expert review.", languages), "data_type": data_type, "usage_class": "research_extension", "requiredness": "conditional" if condition else "optional", "cardinality": "0..1", "allowed_states": ["present", "absent", "indeterminate", "not_assessed", "not_applicable", "unknown", "measured", "reported"], "anatomy_path": candidate["anatomy_path"], "laterality": "instance_specific", "source_refs": [{"source_id": source_id, "support": "research", "locator": f"{candidate['report_count']} reports"}], "evidence_claim_refs": [claim_id], "localization_status": "unverified", "research_context": {"task": "property-graph corpus template induction", "maturity": "exploratory", "cohort": f"{candidate['report_count']} supporting reports"}, "rendering": {"style": "line"}, "notes": localized(f"support={candidate['support']:.3f}; stability={candidate['bootstrap_stability']:.3f}; mdl_gain={candidate['mdl_gain']:.1f}", languages)}
-        units = [unit for unit in candidate["units"] if unit]
         if data_type == "quantity" and len(units) == 1:
             node["unit"] = units[0]
             node["measurement"] = {"quantity_kind": candidate["facet"], "canonical_unit": units[0]}
-        if data_type == "choice" and 1 < len(candidate["values"]) <= 20:
-            node["value_set"] = [{"code": slug(value), "display": localized(value, languages)} for value in candidate["values"]]
+        if data_type == "choice":
+            node["value_set"] = [{"code": slug(value), "display": localized(value, languages)} for value in values]
         if condition:
             node["condition"] = condition
             node["activation_rules"] = [{"when": condition, "effect": "include", "rationale": f"Corpus association hypothesis (confidence={edge['confidence']}, lift={edge['lift']}); not a clinical rule.", "source_refs": [{"source_id": source_id, "support": "research", "locator": f"joint reports {edge['joint_reports']}"}]}]
@@ -419,7 +430,7 @@ def compile_template(request: Dict[str, Any], corpus_path: Path, fields: List[Di
         for name, entry in sorted(node_map.items()):
             field_id = ".".join(["corpus", *prefix, name])
             candidate = dict(synthetic)
-            claim_id = new_claim(field_id, candidate, "section_requirement")
+            claim_id = new_claim(field_id, candidate, "section_requirement", "object")
             components = build_groups(entry["_children"], [*prefix, name]) + entry["_leaves"]
             result.append({"id": field_id, "labels": localized(name.replace("_", " ").title(), languages), "definition": localized("Corpus-induced grouping node.", languages), "data_type": "object", "usage_class": "research_extension", "requiredness": "optional", "cardinality": "0..1", "allowed_states": ["reported", "not_assessed", "not_applicable", "unknown"], "source_refs": [{"source_id": source_id, "support": "research", "locator": "derived grouping"}], "evidence_claim_refs": [claim_id], "components": components, "laterality": "none", "localization_status": "unverified", "research_context": {"task": "property-graph corpus template induction", "maturity": "exploratory"}, "rendering": {"style": "table"}})
         return result
@@ -491,7 +502,7 @@ def main() -> int:
     (args.output_dir / "template.yaml").write_text(yaml.safe_dump(template, allow_unicode=True, sort_keys=False, width=120), encoding="utf-8")
     if not validation["valid"]:
         (args.output_dir / "validation-errors.json").write_text(json.dumps(validation, ensure_ascii=False, indent=2), encoding="utf-8")
-        raise SystemExit("compiled template failed validation")
+        raise SystemExit("compiled template failed validation: " + "; ".join(validation["errors"]))
     render_package(template, args.output_dir / "rendered")
     print(json.dumps({"reports": len(reports), "observations": len(normalized), "retained_fields": len(retained), "excluded_fields": len(excluded), "conditional_edges": len(edges), "template_valid": True}, ensure_ascii=False))
     return 0

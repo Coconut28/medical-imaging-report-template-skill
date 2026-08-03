@@ -18,6 +18,8 @@ Build a research-grade template package from current authoritative evidence. Tre
 - Keep stable English field IDs across languages and localizations.
 - Use the canonical YAML as the single source of truth. Render JSON, Markdown, and CSV from it.
 - Save the evidence pack locally. A URL-only bibliography is not a completed source pack.
+- New builds and release validation use canonical schema 2.0 only. Never draft a schema 1.0 template or use it as a fallback when extraction, reconciliation, or compilation is incomplete.
+- Never hide independently recordable structures, measurements, facets, thresholds, or categorical choices inside a field definition or free-text control.
 - Distinguish `template_induction` (AI discovers fields/tree) from `template_population` (AI fills a predefined template), `report_restructuring`, and image-to-report generation.
 - Keep the corpus algorithm independent of ASTAR: do not import or call `astar.*`, embedding clustering, or incremental slot-tree insertion.
 
@@ -210,6 +212,8 @@ python scripts/compile_evidence_template.py \
 
 For `agent_default`, apply the `evidence_reconciliation` prompt contract in `assets/prompt-pack.yaml`, save `reconciliation-plan.json`, and rerun the compiler with `--plan reconciliation-plan.json`. The compiler must account for every input Claim as compiled, conflict-related, or explicitly dropped. It constructs the field tree, provenance links, activation rules, conflicts, evidence ledger, and quality counts in code and validates the final template against `references/canonical-template.schema.json`.
 
+Compilation is incomplete if `source_artifacts`, atomic Claim semantics, `reconciliation-plan.json`, or `compilation-report.json` are absent. Do not replace a failed compiler run with model-authored YAML. The release validator rejects schema 1.0, untyped containers, choices without value sets, quantities without measurement metadata/units, compound free-text leaves, atomic Claims mapped only to grouping parents, and multiple atomic candidate identities merged into one leaf.
+
 Use these required usage classes:
 
 - `clinical_core`: supported by authoritative reporting or procedure evidence;
@@ -246,6 +250,8 @@ For schema 2.0 it also renders nested depth, parent ID, anatomy path, laterality
 Read `references/validation-rubric.md`. Do not call the package complete unless:
 
 - schema and semantic validation pass;
+- schema version is exactly 2.0 and both saved source artifacts and atomic evidence Claims are non-empty;
+- `atomic_leaf_coverage` is 1.0 and `compound_leaf_fields` is 0;
 - all clinical-core source references resolve;
 - bilingual labels cover all fields when bilingual output is requested;
 - unresolved conflicts are counted and visible;
