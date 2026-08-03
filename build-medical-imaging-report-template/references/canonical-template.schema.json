@@ -4,7 +4,7 @@
   "title": "Canonical medical imaging report template",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "template_metadata", "scenario", "languages", "sections", "sources", "conflicts", "quality"],
+  "required": ["schema_version", "template_metadata", "scenario", "languages", "sections", "sources", "source_artifacts", "evidence_claims", "conflicts", "quality"],
   "$defs": {
     "localizedText": {
       "type": "object",
@@ -56,6 +56,21 @@
         "evidence_excerpt": {"type": "string", "maxLength": 500},
         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
         "review_status": {"enum": ["unreviewed", "model_checked", "human_verified", "rejected"]},
+        "candidate_path": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "candidate_field": {"type": "string", "minLength": 1},
+        "definition": {"type": "string"},
+        "data_type": {"enum": ["string", "text", "integer", "decimal", "boolean", "date", "datetime", "code", "quantity", "choice", "multichoice", "object", "array", "unknown"]},
+        "cardinality": {"type": "string"},
+        "laterality": {"enum": ["left", "right", "bilateral", "left_right", "midline", "none", "unknown"]},
+        "unit": {"type": "string"},
+        "allowed_values": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+        "measurement_method": {"type": "string"},
+        "reference_standard": {"type": "string"},
+        "threshold": {"type": "string"},
+        "activation_condition": {"type": "string"},
+        "dependencies": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+        "exclusions": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+        "coverage_tags": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
         "notes": {"type": "string"}
       }
     },
@@ -166,7 +181,7 @@
     }
   },
   "properties": {
-    "schema_version": {"enum": ["1.0", "2.0"]},
+    "schema_version": {"const": "2.0"},
     "template_metadata": {
       "type": "object",
       "additionalProperties": false,
@@ -256,8 +271,8 @@
         }
       }
     },
-    "source_artifacts": {"type": "array", "items": {"$ref": "#/$defs/sourceArtifact"}},
-    "evidence_claims": {"type": "array", "items": {"$ref": "#/$defs/evidenceClaim"}},
+    "source_artifacts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/sourceArtifact"}},
+    "evidence_claims": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/evidenceClaim"}},
     "conflicts": {
       "type": "array",
       "items": {

@@ -5,6 +5,8 @@
 The validator must fail on:
 
 - JSON Schema violations;
+- any canonical version other than schema 2.0;
+- empty or missing saved source artifacts or atomic evidence Claims;
 - duplicate section, field, source, or conflict IDs;
 - unresolved source references;
 - missing requested-language labels;
@@ -17,7 +19,19 @@ The validator must fail on:
 - research extensions without a research context;
 - use of a superseded source as active clinical-core evidence;
 - silent default values anywhere in the template;
-- a mismatch between declared and counted unresolved conflicts.
+- a mismatch between declared and counted unresolved conflicts;
+- a choice or multichoice field without an evidence-backed value set;
+- a quantity without measurement metadata and an explicit unit;
+- an object or array without typed child components;
+- numeric constraints or multiple independently recordable items embedded in a free-text leaf;
+- a data-type mismatch between an atomic Claim and its target field;
+- multiple atomic candidate identities merged into one leaf;
+- an atomic report-content Claim mapped only to a grouping parent rather than a typed leaf;
+- a clinical-core leaf supported only by section/definition Claims;
+- a purported atomic Claim that still enumerates multiple independently recordable items;
+- a target leaf that discards a multi-level candidate anatomy/semantic path.
+
+The validation report must expose `leaf_fields`, `open_text_leaf_fields`, `compound_leaf_fields`, `atomic_leaf_claims`, and `atomic_leaf_coverage`. A non-empty template with zero atomic leaf Claims reports coverage `0.0`, not vacuous full coverage. Release requires `compound_leaf_fields: 0` and `atomic_leaf_coverage: 1.0`.
 
 Warnings should cover unknown license status, unknown source currency, unverified terminology mapping, or incomplete language definitions.
 

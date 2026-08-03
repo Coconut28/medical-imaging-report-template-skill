@@ -36,6 +36,13 @@ SUPPORT_BY_CLAIM_TYPE = {
     "localization": "localization",
     "research_candidate": "research",
 }
+CLAIM_SEMANTIC_KEYS = {
+    "candidate_path", "candidate_field", "definition", "data_type", "cardinality",
+    "laterality", "unit", "allowed_values", "measurement_method",
+    "reference_standard", "threshold", "activation_condition", "dependencies",
+    "exclusions", "coverage_tags",
+}
+REQUIRED_CLAIM_SEMANTIC_KEYS = {"candidate_path", "candidate_field", "data_type"}
 
 
 def read_jsonl(paths: Sequence[Path]) -> List[Dict[str, Any]]:
@@ -96,6 +103,10 @@ def canonical_claim(raw: Dict[str, Any], target_ids: List[str]) -> Dict[str, Any
     excerpt = raw.get("evidence_excerpt") or raw.get("supporting_excerpt")
     if excerpt:
         result["evidence_excerpt"] = str(excerpt)[:500]
+    for key in CLAIM_SEMANTIC_KEYS:
+        value = raw.get(key)
+        if key in raw and (key in REQUIRED_CLAIM_SEMANTIC_KEYS or value not in (None, "", [])):
+            result[key] = value
     note_parts = []
     if raw.get("verification_note"):
         note_parts.append(str(raw["verification_note"]))
@@ -435,6 +446,13 @@ def main() -> int:
         validation = validate_template(template, args.output.resolve().parent)
         if not validation["valid"]:
             raise ValueError("compiled canonical template failed validation: " + "; ".join(validation["errors"]))
+        compilation_report["granularity_audit"] = {
+            key: validation["metrics"].get(key)
+            for key in (
+                "leaf_fields", "max_field_depth", "atomic_leaf_claims",
+                "atomic_leaf_coverage", "open_text_leaf_fields", "compound_leaf_fields",
+            )
+        }
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(yaml.safe_dump(template, allow_unicode=True, sort_keys=False, width=120), encoding="utf-8")
         report_path = args.report or args.output.with_name("compilation-report.json")

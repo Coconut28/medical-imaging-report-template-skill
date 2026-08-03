@@ -238,6 +238,7 @@ def make_fixture(base_dir: Path) -> tuple[dict, dict]:
     for field in fields:
         research = field["usage_class"] == "research_extension"
         conditional = field.get("requiredness") == "conditional"
+        field_parts = field["id"].split(".")
         claims.append({
             "claim_id": field["evidence_claim_refs"][0],
             "source_id": "synthetic.standard",
@@ -251,6 +252,20 @@ def make_fixture(base_dir: Path) -> tuple[dict, dict]:
             "paraphrase": f"Synthetic requirement for {field['id']}.",
             "confidence": 1.0,
             "review_status": "model_checked",
+            "candidate_path": field_parts[:-1],
+            "candidate_field": field_parts[-1],
+            "data_type": field["data_type"],
+            "cardinality": field["cardinality"],
+            "laterality": field.get("laterality", "none"),
+            "unit": field.get("unit", ""),
+            "allowed_values": [item["code"] for item in field.get("value_set", [])],
+            "measurement_method": field.get("measurement", {}).get("method", ""),
+            "reference_standard": "",
+            "threshold": "",
+            "activation_condition": field.get("condition", ""),
+            "dependencies": [],
+            "exclusions": [],
+            "coverage_tags": ["field"],
         })
     template = {
         "schema_version": "2.0",
@@ -482,6 +497,101 @@ def main() -> int:
         missing_artifact["source_artifacts"][0]["local_path"] = "missing-source-card.md"
         require(not validate_template(missing_artifact, output_dir)["valid"], "missing artifact passed validation")
 
+        legacy_template = copy.deepcopy(template)
+        legacy_template["schema_version"] = "1.0"
+        require(not validate_template(legacy_template, output_dir)["valid"], "legacy schema 1.0 passed the release validator")
+
+        missing_claim_semantics = copy.deepcopy(template)
+        del missing_claim_semantics["evidence_claims"][0]["candidate_field"]
+        require(not validate_template(missing_claim_semantics, output_dir)["valid"], "claim without atomic semantic identity passed")
+
+        choice_without_values = copy.deepcopy(template)
+        del field_by_id(choice_without_values, "anatomy.brain.assessment.status")["value_set"]
+        require(not validate_template(choice_without_values, output_dir)["valid"], "choice without value_set passed")
+
+        unsupported_choice_values = copy.deepcopy(template)
+        unsupported_status = field_by_id(unsupported_choice_values, "anatomy.brain.assessment.status")
+        unsupported_status_claim = next(
+            claim for claim in unsupported_choice_values["evidence_claims"]
+            if claim["claim_id"] == unsupported_status["evidence_claim_refs"][0]
+        )
+        unsupported_status_claim["allowed_values"] = []
+        require(not validate_template(unsupported_choice_values, output_dir)["valid"], "choice options without atomic allowed_values passed")
+
+        quantity_without_metadata = copy.deepcopy(template)
+        del field_by_id(quantity_without_metadata, "anatomy.brain.biometry.value")["measurement"]
+        require(not validate_template(quantity_without_metadata, output_dir)["valid"], "quantity without measurement metadata passed")
+
+        unsupported_quantity_unit = copy.deepcopy(template)
+        unsupported_value = field_by_id(unsupported_quantity_unit, "anatomy.brain.biometry.value")
+        unsupported_value_claim = next(
+            claim for claim in unsupported_quantity_unit["evidence_claims"]
+            if claim["claim_id"] == unsupported_value["evidence_claim_refs"][0]
+        )
+        unsupported_value_claim["unit"] = "cm"
+        require(not validate_template(unsupported_quantity_unit, output_dir)["valid"], "quantity unit without atomic support passed")
+
+        empty_container = copy.deepcopy(template)
+        del field_by_id(empty_container, "anatomy.brain.biometry")["components"]
+        require(not validate_template(empty_container, output_dir)["valid"], "object without typed children passed")
+
+        compound_text = copy.deepcopy(template)
+        field_by_id(compound_text, "anatomy.brain.assessment.abnormal_details")["definition"] = localized(
+            "Record size, morphology, signal, and adjacent-structure relationship.",
+            "记录大小、形态、信号及邻近结构关系。",
+        )
+        require(not validate_template(compound_text, output_dir)["valid"], "compound free-text leaf passed granularity lint")
+
+        compound_claim = copy.deepcopy(template)
+        procedure_claim = next(
+            claim for claim in compound_claim["evidence_claims"]
+            if claim["candidate_field"] == "indication"
+        )
+        procedure_claim["definition"] = "Record size, morphology, signal, and relationship as one narrative value."
+        require(not validate_template(compound_claim, output_dir)["valid"], "compound source content passed as one atomic Claim")
+
+        section_claim_bypass = copy.deepcopy(template)
+        for claim in section_claim_bypass["evidence_claims"]:
+            claim["claim_type"] = "section_requirement"
+            claim["data_type"] = "unknown"
+        section_bypass_result = validate_template(section_claim_bypass, output_dir)
+        require(not section_bypass_result["valid"], "section-only Claims supported clinical leaves")
+        require(section_bypass_result["metrics"]["atomic_leaf_coverage"] == 0.0, "empty atomic-leaf denominator reported full coverage")
+
+        misaligned_hierarchy = copy.deepcopy(template)
+        hierarchy_claim = next(
+            claim for claim in misaligned_hierarchy["evidence_claims"]
+            if claim["candidate_field"] == "value"
+        )
+        hierarchy_claim["candidate_path"] = ["wrong_system", "wrong_structure"]
+        require(not validate_template(misaligned_hierarchy, output_dir)["valid"], "candidate hierarchy was discarded by target field")
+
+        merged_identities = copy.deepcopy(template)
+        status_field = field_by_id(merged_identities, "anatomy.brain.assessment.status")
+        original_claim = next(
+            claim for claim in merged_identities["evidence_claims"]
+            if claim["claim_id"] == status_field["evidence_claim_refs"][0]
+        )
+        second_claim = copy.deepcopy(original_claim)
+        second_claim["claim_id"] = "claim.anatomy.brain.assessment.second_status"
+        second_claim["candidate_field"] = "second_independent_status"
+        merged_identities["evidence_claims"].append(second_claim)
+        status_field["evidence_claim_refs"].append(second_claim["claim_id"])
+        require(not validate_template(merged_identities, output_dir)["valid"], "multiple atomic identities merged into one leaf")
+
+        parent_only_atomic_claim = copy.deepcopy(template)
+        brain_field = field_by_id(parent_only_atomic_claim, "anatomy.brain")
+        value_claim = next(
+            claim for claim in parent_only_atomic_claim["evidence_claims"]
+            if claim["candidate_field"] == "value"
+        )
+        orphaned_claim = copy.deepcopy(value_claim)
+        orphaned_claim["claim_id"] = "claim.anatomy.brain.parent_only_measurement"
+        orphaned_claim["target_ids"] = [brain_field["id"]]
+        parent_only_atomic_claim["evidence_claims"].append(orphaned_claim)
+        brain_field["evidence_claim_refs"].append(orphaned_claim["claim_id"])
+        require(not validate_template(parent_only_atomic_claim, output_dir)["valid"], "atomic claim resolved only to a grouping parent")
+
         equal_support_fields = [
             {"candidate_id": "a", "section": "findings", "anatomy_path": ["brain"], "report_ids": ["r1", "r2", "r3"], "report_count": 3},
             {"candidate_id": "b", "section": "findings", "anatomy_path": ["brain"], "report_ids": ["r1", "r2", "r3"], "report_count": 3},
@@ -592,7 +702,9 @@ def main() -> int:
         runtime = LLMRuntime(mock_config_path)
         extraction_prompt = get_prompt("evidence_extraction")
         require(get_prompt("search_planning")["version"] == "search-planning-v2", "old database-aware search prompt loaded")
-        require(extraction_prompt["version"] == "evidence-extraction-v2", "old evidence prompt loaded")
+        require(extraction_prompt["version"] == "evidence-extraction-v3", "old evidence prompt loaded")
+        require(get_prompt("evidence_coverage_audit")["version"] == "evidence-coverage-audit-v2", "old coverage prompt loaded")
+        require(get_prompt("evidence_reconciliation")["version"] == "evidence-reconciliation-v2", "old reconciliation prompt loaded")
         require("EXAMPLE 2" in extraction_prompt.get("few_shot_examples", ""), "evidence few-shot missing")
 
         claim_chunk = {"chunk_id": "test.chunk.1", "source_id": "test.source", "artifact_id": "test.artifact", "locator": "test page 1", "content_type": "text", "content": "Synthetic field one and field two."}
@@ -677,7 +789,8 @@ def main() -> int:
     print(
         "PASS: generated synthetic request/schema/rendering, 9 guarded search buckets, multi-backend discovery/deduplication, interview, "
         "source/condition/cycle/artifact gates, evidence verification and coverage, deterministic compiler "
-        "Claim accounting, traceable doctor HTML, permission-gated preflight, PHI privacy gate, and "
+        "Claim accounting, schema-2-only atomic granularity/type/value/unit/hierarchy gates, "
+        "traceable doctor HTML, permission-gated preflight, PHI privacy gate, and "
         "globally normalized merge-group corpus induction"
     )
     return 0
