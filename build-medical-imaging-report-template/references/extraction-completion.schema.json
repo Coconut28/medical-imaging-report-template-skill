@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/build-medical-imaging-report-template/extraction-completion.schema.json",
+  "title": "Evidence extraction completion gate",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["completion_version", "status", "generated_at", "artifacts", "run", "metrics", "source_metrics", "gates", "errors"],
+  "$defs": {
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    }
+  },
+  "properties": {
+    "completion_version": {"const": "1.0"},
+    "status": {"enum": ["complete", "incomplete"]},
+    "generated_at": {"type": "string", "format": "date-time"},
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chunks", "request", "claims", "coverage_ledger", "performance"],
+      "properties": {
+        "chunks": {"$ref": "#/$defs/artifact"},
+        "request": {"$ref": "#/$defs/artifact"},
+        "claims": {"$ref": "#/$defs/artifact"},
+        "coverage_ledger": {"$ref": "#/$defs/artifact"},
+        "performance": {"$ref": "#/$defs/artifact"}
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["extraction_run_fingerprint", "model_identity", "execution_mode", "coverage_audit", "verification"],
+      "properties": {
+        "extraction_run_fingerprint": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "model_identity": {"type": "object"},
+        "execution_mode": {"enum": ["provider", "agent_default_import"]},
+        "coverage_audit": {"type": "boolean"},
+        "verification": {"type": "boolean"}
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chunks", "claims", "reviewed_claims", "sources", "sources_with_claims", "coverage_chunks", "coverage_complete_chunks", "unresolved_ambiguities"],
+      "properties": {
+        "chunks": {"type": "integer", "minimum": 0},
+        "claims": {"type": "integer", "minimum": 0},
+        "reviewed_claims": {"type": "integer", "minimum": 0},
+        "sources": {"type": "integer", "minimum": 0},
+        "sources_with_claims": {"type": "integer", "minimum": 0},
+        "coverage_chunks": {"type": "integer", "minimum": 0},
+        "coverage_complete_chunks": {"type": "integer", "minimum": 0},
+        "unresolved_ambiguities": {"type": "integer", "minimum": 0}
+      }
+    },
+    "source_metrics": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["chunks", "artifacts", "claims", "reviewed_claims"],
+        "properties": {
+          "chunks": {"type": "integer", "minimum": 0},
+          "artifacts": {"type": "integer", "minimum": 0},
+          "claims": {"type": "integer", "minimum": 0},
+          "reviewed_claims": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chunks_present", "claims_present", "every_source_has_claims", "coverage_audit_complete", "verification_complete", "claim_provenance_valid", "run_fingerprint_current"],
+      "properties": {
+        "chunks_present": {"type": "boolean"},
+        "claims_present": {"type": "boolean"},
+        "every_source_has_claims": {"type": "boolean"},
+        "coverage_audit_complete": {"type": "boolean"},
+        "verification_complete": {"type": "boolean"},
+        "claim_provenance_valid": {"type": "boolean"},
+        "run_fingerprint_current": {"type": "boolean"}
+      }
+    },
+    "errors": {"type": "array", "items": {"type": "string"}}
+  }
+}

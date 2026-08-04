@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Extract and optionally verify atomic evidence claims from located document chunks."""
+"""Extract, coverage-audit, verify, and hash atomic evidence from located chunks."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import re
 import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from _common import load_data
+from finalize_extraction import build_completion as build_extraction_completion
+from finalize_extraction import expected_run_fingerprint
 from llm_runtime import LLMRuntime
 from prompt_pack import get_prompt
 
@@ -141,17 +144,9 @@ def claim_key(claim: Dict[str, Any]) -> tuple:
     )
 
 
-def audit_chunk_coverage(runtime: LLMRuntime, chunk: Dict[str, Any], claims: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    prompt = get_prompt("evidence_coverage_audit")
-    claim_contract = get_prompt("evidence_extraction")["output_contract"]
-    user = (
-        "CHUNK_METADATA_JSON:\n" + json.dumps({key: chunk[key] for key in ("chunk_id", "locator", "content_type")}, ensure_ascii=False)
-        + "\n\nSOURCE_CHUNK:\n" + chunk["content"]
-        + "\n\nEXISTING_CLAIMS_JSON:\n" + json.dumps(claims, ensure_ascii=False, indent=2)
-        + "\n\nMISSING_CLAIM_CONTRACT:\n" + claim_contract
-        + "\n\nOUTPUT_CONTRACT:\n" + prompt["output_contract"]
-    )
-    result = runtime.call_json("evidence_coverage_audit", prompt["system"], user, data_class="public")
+def apply_coverage_result(
+    chunk: Dict[str, Any], claims: List[Dict[str, Any]], result: Any
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     if not isinstance(result, dict):
         raise ValueError("coverage auditor must return a JSON object")
     known = {claim_key(claim) for claim in claims}
@@ -163,16 +158,58 @@ def audit_chunk_coverage(runtime: LLMRuntime, chunk: Dict[str, Any], claims: Lis
             candidate["verification_note"] = "added by source-unit coverage audit"
             augmented.append(candidate)
             known.add(key)
+    units = result.get("coverage_units", [])
+    if not isinstance(units, list) or (str(chunk.get("content", "")).strip() and not units):
+        raise ValueError(f"{chunk['chunk_id']}: coverage audit must inventory at least one source unit")
+    known_claim_ids = {
+        identifier
+        for claim in augmented
+        for identifier in (claim["claim_id"], claim["claim_id"].split(".")[-1])
+    }
+    unit_ids = []
+    for unit in units:
+        if not isinstance(unit, dict) or not str(unit.get("unit_id", "")).strip():
+            raise ValueError(f"{chunk['chunk_id']}: every coverage unit requires unit_id")
+        unit_ids.append(str(unit["unit_id"]))
+        decision = str(unit.get("decision", ""))
+        if decision not in {"covered", "missing_claim", "non_report_content"}:
+            raise ValueError(f"{chunk['chunk_id']}: unsupported coverage decision {decision!r}")
+        covered_by = unit.get("covered_by", [])
+        if decision in {"covered", "missing_claim"}:
+            if not isinstance(covered_by, list) or not covered_by:
+                raise ValueError(f"{chunk['chunk_id']}: reportable coverage unit requires covered_by")
+            unknown = sorted(str(value) for value in covered_by if str(value) not in known_claim_ids)
+            if unknown:
+                raise ValueError(f"{chunk['chunk_id']}: coverage unit references unknown Claims {unknown}")
+        elif not str(unit.get("reason", "")).strip():
+            raise ValueError(f"{chunk['chunk_id']}: non-report content coverage unit requires reason")
+    repeated_units = {value for value, count in Counter(unit_ids).items() if count > 1}
+    if repeated_units:
+        raise ValueError(f"{chunk['chunk_id']}: duplicate coverage unit IDs: {sorted(repeated_units)}")
     ledger = {
         "chunk_id": chunk["chunk_id"],
         "locator": chunk["locator"],
-        "coverage_units": result.get("coverage_units", []),
+        "coverage_units": units,
         "coverage_complete": bool(result.get("coverage_complete", False)),
         "unresolved_ambiguities": result.get("unresolved_ambiguities", []),
         "claims_before": len(claims),
         "claims_after": len(augmented),
     }
     return augmented, ledger
+
+
+def audit_chunk_coverage(runtime: LLMRuntime, chunk: Dict[str, Any], claims: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    prompt = get_prompt("evidence_coverage_audit")
+    claim_contract = get_prompt("evidence_extraction")["output_contract"]
+    user = (
+        "CHUNK_METADATA_JSON:\n" + json.dumps({key: chunk[key] for key in ("chunk_id", "locator", "content_type")}, ensure_ascii=False)
+        + "\n\nSOURCE_CHUNK:\n" + chunk["content"]
+        + "\n\nEXISTING_CLAIMS_JSON:\n" + json.dumps(claims, ensure_ascii=False, indent=2)
+        + "\n\nMISSING_CLAIM_CONTRACT:\n" + claim_contract
+        + "\n\nOUTPUT_CONTRACT:\n" + prompt["output_contract"]
+    )
+    result = runtime.call_json("evidence_coverage_audit", prompt["system"], user, data_class="public")
+    return apply_coverage_result(chunk, claims, result)
 
 
 def revise_claim(claim: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
@@ -194,17 +231,11 @@ def revise_claim(claim: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[Dict[str
     return revised, ignored
 
 
-def verify_chunk(runtime: LLMRuntime, chunk: Dict[str, Any], claims: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def apply_verification_result(
+    chunk: Dict[str, Any], claims: List[Dict[str, Any]], result: Any
+) -> List[Dict[str, Any]]:
     if not claims:
         return []
-    prompt = get_prompt("evidence_verification")
-    user = (
-        "CHUNK_METADATA_JSON:\n" + json.dumps({key: chunk[key] for key in ("chunk_id", "locator")}, ensure_ascii=False)
-        + "\n\nSOURCE_CHUNK:\n" + chunk["content"]
-        + "\n\nCANDIDATE_CLAIMS_JSON:\n" + json.dumps(claims, ensure_ascii=False, indent=2)
-        + "\n\nOUTPUT_CONTRACT:\n" + prompt["output_contract"]
-    )
-    result = runtime.call_json("evidence_verification", prompt["system"], user, data_class="public")
     if not isinstance(result, dict) or not isinstance(result.get("decisions", []), list):
         raise ValueError("evidence verifier must return an object containing a decisions array")
     decision_rows = [item for item in result.get("decisions", []) if isinstance(item, dict)]
@@ -270,6 +301,20 @@ def verify_chunk(runtime: LLMRuntime, chunk: Dict[str, Any], claims: List[Dict[s
     return verified
 
 
+def verify_chunk(runtime: LLMRuntime, chunk: Dict[str, Any], claims: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not claims:
+        return []
+    prompt = get_prompt("evidence_verification")
+    user = (
+        "CHUNK_METADATA_JSON:\n" + json.dumps({key: chunk[key] for key in ("chunk_id", "locator")}, ensure_ascii=False)
+        + "\n\nSOURCE_CHUNK:\n" + chunk["content"]
+        + "\n\nCANDIDATE_CLAIMS_JSON:\n" + json.dumps(claims, ensure_ascii=False, indent=2)
+        + "\n\nOUTPUT_CONTRACT:\n" + prompt["output_contract"]
+    )
+    result = runtime.call_json("evidence_verification", prompt["system"], user, data_class="public")
+    return apply_verification_result(chunk, claims, result)
+
+
 def write_jsonl(path: Path, rows: Iterable[Dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
@@ -327,15 +372,172 @@ def write_cache(path: Path, payload: Dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def model_identity(runtime: Optional[LLMRuntime], agent_model_id: str = "") -> Dict[str, Any]:
+    if runtime:
+        routes = {}
+        for task in ("evidence_extraction", "evidence_coverage_audit", "evidence_verification"):
+            route = runtime.route(task)
+            routes[task] = {
+                key: route.get(key)
+                for key in ("provider_name", "model", "protocol", "base_url")
+            }
+        return {"provider": "configured", "routes": routes, "generation": runtime.config.get("generation", {})}
+    return {"provider": "agent_default", "model": agent_model_id}
+
+
+def extraction_run_fingerprint(
+    request: Dict[str, Any], identity: Dict[str, Any], *, coverage_audit: bool, verify: bool
+) -> str:
+    return expected_run_fingerprint(
+        request, identity, coverage_audit=coverage_audit, verification=verify
+    )
+
+
+def extraction_task_fingerprint(run_fingerprint: str, chunk: Dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {"extraction_run_fingerprint": run_fingerprint, "chunk": chunk},
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def write_agent_tasks(
+    path: Path,
+    chunks: List[Dict[str, Any]],
+    request: Dict[str, Any],
+    identity: Dict[str, Any],
+    run_fingerprint: str,
+    *,
+    coverage_audit: bool,
+    verify: bool,
+) -> None:
+    extraction_prompt = get_prompt("evidence_extraction")
+    coverage_prompt = get_prompt("evidence_coverage_audit") if coverage_audit else None
+    verification_prompt = get_prompt("evidence_verification") if verify else None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for index, chunk in enumerate(chunks, start=1):
+            task_fingerprint = extraction_task_fingerprint(run_fingerprint, chunk)
+            example = {
+                "extraction_run_fingerprint": run_fingerprint,
+                "task_fingerprint": task_fingerprint,
+                "chunk_id": chunk["chunk_id"],
+                "extraction": {"claims": [
+                    {
+                        "local_claim_id": "example_field",
+                        "claim_type": "field_requirement",
+                        "candidate_path": ["anatomy", "structure"],
+                        "candidate_field": "assessment_status",
+                        "definition": "Assessment status for the named structure.",
+                        "requirement_level": "recommended",
+                        "data_type": "choice",
+                        "cardinality": "0..1",
+                        "laterality": "none",
+                        "unit": "",
+                        "allowed_values": ["normal", "abnormal"],
+                        "measurement_method": "",
+                        "reference_standard": "",
+                        "threshold": "",
+                        "activation_condition": "",
+                        "dependencies": [],
+                        "scenario_scope": {},
+                        "exclusions": [],
+                        "paraphrase": "Record the assessment status.",
+                        "supporting_excerpt": "Normal / Abnormal",
+                        "extraction_mode": "explicit",
+                        "confidence": 0.95,
+                        "coverage_tags": ["field", "value_set"]
+                    }
+                ]},
+                "coverage_audit": {
+                    "coverage_units": [{
+                        "unit_id": "u1", "supporting_excerpt": "Normal / Abnormal",
+                        "semantic_role": "field", "covered_by": ["example_field"],
+                        "decision": "covered", "reason": "Directly represented by example_field."
+                    }],
+                    "missing_claims": [],
+                    "coverage_complete": True,
+                    "unresolved_ambiguities": []
+                } if coverage_audit else None,
+                "verification": {
+                    "decisions": [{"local_claim_id": "example_field", "decision": "accept", "reason": "Directly supported by the supplied chunk.", "revised_claim": {}, "split_claims": []}]
+                } if verify else None,
+            }
+            task = {
+                "task_id": f"evidence_chunk_{index:05d}",
+                "chunk_id": chunk["chunk_id"],
+                "extraction_run_fingerprint": run_fingerprint,
+                "task_fingerprint": task_fingerprint,
+                "model_identity": identity,
+                "scenario": request.get("scenario", {}),
+                "chunk": chunk,
+                "workflow": {
+                    "order": [
+                        "evidence_extraction",
+                        *( ["evidence_coverage_audit"] if coverage_audit else [] ),
+                        *( ["evidence_verification"] if verify else [] ),
+                    ],
+                    "evidence_extraction": extraction_prompt,
+                    "evidence_coverage_audit": coverage_prompt,
+                    "evidence_verification": verification_prompt,
+                    "instruction": (
+                        "Use only this source chunk. Execute the listed stages in order. The coverage audit must inventory every independently reportable source unit, and verification must decide every initial or audit-added claim. Return one JSON object only."
+                    ),
+                },
+                "response_example": example,
+                "isolation": {
+                    "conversation_history_allowed": False,
+                    "fresh_context_required": True,
+                    "input_scope": "this manifest only",
+                },
+            }
+            handle.write(json.dumps(task, ensure_ascii=False) + "\n")
+
+
+def read_agent_responses(
+    paths: List[Path], chunks: List[Dict[str, Any]], run_fingerprint: str
+) -> Dict[str, Dict[str, Any]]:
+    responses: Dict[str, Dict[str, Any]] = {}
+    chunk_by_id = {str(chunk["chunk_id"]): chunk for chunk in chunks}
+    for path in paths:
+        for response in read_jsonl(path):
+            chunk_id = str(response.get("chunk_id", ""))
+            if chunk_id in responses:
+                raise ValueError(f"duplicate agent response for chunk {chunk_id}")
+            chunk = chunk_by_id.get(chunk_id)
+            if not chunk:
+                raise ValueError(f"agent response references unknown chunk {chunk_id}")
+            if str(response.get("extraction_run_fingerprint", "")) != run_fingerprint:
+                raise ValueError(f"{chunk_id}: extraction_run_fingerprint is stale")
+            expected_task = extraction_task_fingerprint(run_fingerprint, chunk)
+            if str(response.get("task_fingerprint", "")) != expected_task:
+                raise ValueError(f"{chunk_id}: task_fingerprint does not match the current chunk/prompt/model")
+            responses[chunk_id] = response
+    missing = sorted(set(chunk_by_id) - set(responses))
+    if missing:
+        raise ValueError("agent responses missing chunks: " + ", ".join(missing[:20]))
+    return responses
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("chunks", type=Path)
     parser.add_argument("--request", type=Path, required=True)
-    parser.add_argument("--llm-config", type=Path, required=True)
+    route = parser.add_mutually_exclusive_group(required=True)
+    route.add_argument("--llm-config", type=Path)
+    route.add_argument("--prepare-only", type=Path, help="Write isolated agent-default extraction manifests without calling a provider.")
+    route.add_argument("--responses-jsonl", type=Path, action="append", help="Import isolated agent-default responses; may be repeated.")
+    parser.add_argument(
+        "--agent-model-id", default=os.getenv("AGENT_MODEL_ID", ""),
+        help="Required for agent-default prepare/import so prompt or model changes invalidate stale responses.",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--coverage-audit", action="store_true")
     parser.add_argument("--coverage-ledger", type=Path)
+    parser.add_argument("--completion", type=Path, help="Extraction-completion gate; defaults beside OUTPUT.")
     parser.add_argument("--max-workers", type=int, default=4, help="Concurrent chunks; each chunk retains extraction -> audit -> verification order.")
     parser.add_argument("--cache-dir", type=Path, help="Persistent per-chunk cache; default is OUTPUT_PARENT/.evidence-cache.")
     parser.add_argument("--no-cache", action="store_true")
@@ -344,13 +546,34 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.max_workers <= 32:
         parser.error("--max-workers must be between 1 and 32")
+    if not args.coverage_audit or not args.verify:
+        parser.error("--coverage-audit and --verify are required for a compilable extraction artifact")
+    if (args.prepare_only or args.responses_jsonl) and not str(args.agent_model_id).strip():
+        parser.error("--agent-model-id (or AGENT_MODEL_ID) is required for agent-default extraction")
     started = time.monotonic()
     chunks = read_jsonl(args.chunks)
     request = load_data(args.request)
-    runtime = LLMRuntime(args.llm_config)
+    runtime = LLMRuntime(args.llm_config) if args.llm_config else None
+    identity = model_identity(runtime, str(args.agent_model_id).strip())
+    run_fingerprint = extraction_run_fingerprint(
+        request, identity, coverage_audit=args.coverage_audit, verify=args.verify
+    )
+    if args.prepare_only:
+        write_agent_tasks(
+            args.prepare_only, chunks, request, identity, run_fingerprint,
+            coverage_audit=args.coverage_audit, verify=args.verify,
+        )
+        print(
+            f"PASS: wrote {len(chunks)} isolated evidence-extraction tasks to {args.prepare_only}",
+            flush=True,
+        )
+        return 0
+
     cache_dir = args.cache_dir or args.output.parent / ".evidence-cache"
 
     def process_chunk(index: int, chunk: Dict[str, Any]) -> Dict[str, Any]:
+        if runtime is None:
+            raise ValueError("provider extraction requires --llm-config")
         chunk_started = time.monotonic()
         fingerprint = cache_fingerprint(
             runtime, request, chunk,
@@ -392,7 +615,28 @@ def main() -> int:
         }
 
     results: List[Dict[str, Any]] = []
-    if chunks:
+    if args.responses_jsonl:
+        imported = read_agent_responses(args.responses_jsonl, chunks, run_fingerprint)
+        for index, chunk in enumerate(chunks):
+            response = imported[chunk["chunk_id"]]
+            extraction = response.get("extraction")
+            if not isinstance(extraction, dict):
+                raise ValueError(f"{chunk['chunk_id']}: response requires extraction object")
+            claims = normalize_claims(chunk, extraction.get("claims", []))
+            ledger = None
+            if args.coverage_audit:
+                claims, ledger = apply_coverage_result(chunk, claims, response.get("coverage_audit"))
+            if args.verify:
+                claims = apply_verification_result(chunk, claims, response.get("verification"))
+            results.append({
+                "index": index,
+                "chunk_id": chunk["chunk_id"],
+                "claims": claims,
+                "coverage_ledger": ledger,
+                "cache_hit": False,
+                "elapsed_seconds": 0.0,
+            })
+    elif chunks:
         with ThreadPoolExecutor(max_workers=min(args.max_workers, len(chunks))) as executor:
             futures = {
                 executor.submit(process_chunk, index, chunk): chunk["chunk_id"]
@@ -416,9 +660,8 @@ def main() -> int:
         if result.get("coverage_ledger") is not None
     ]
     write_jsonl(args.output, all_claims)
-    if args.coverage_audit:
-        ledger_path = args.coverage_ledger or args.output.with_name(args.output.stem + ".coverage.jsonl")
-        write_jsonl(ledger_path, coverage_ledgers)
+    ledger_path = args.coverage_ledger or args.output.with_name(args.output.stem + ".coverage.jsonl")
+    write_jsonl(ledger_path, coverage_ledgers)
     performance_path = args.performance_report or args.output.with_name(args.output.stem + ".performance.json")
     performance = {
         "performance_version": "1.0",
@@ -430,18 +673,36 @@ def main() -> int:
         "max_workers": args.max_workers,
         "coverage_audit": args.coverage_audit,
         "verification": args.verify,
+        "extraction_run_fingerprint": run_fingerprint,
+        "model_identity": identity,
+        "execution_mode": "agent_default_import" if args.responses_jsonl else "provider",
         "chunk_elapsed_seconds": {
             result["chunk_id"]: result["elapsed_seconds"] for result in results
         },
     }
     performance_path.parent.mkdir(parents=True, exist_ok=True)
     performance_path.write_text(json.dumps(performance, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    completion_path = args.completion or args.output.with_name(args.output.stem + ".extraction-completion.json")
+    completion = build_extraction_completion(
+        chunks_path=args.chunks,
+        request_path=args.request,
+        claims_path=args.output,
+        coverage_path=ledger_path,
+        performance_path=performance_path,
+        output_path=completion_path,
+    )
+    completion_path.parent.mkdir(parents=True, exist_ok=True)
+    completion_path.write_text(json.dumps(completion, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    status_label = "PASS" if completion["status"] == "complete" else "FAIL"
     print(
-        f"PASS: wrote {len(all_claims)} atomic claims from {len(chunks)} chunks "
-        f"in {performance['elapsed_seconds']}s ({performance['cache_hits']} cache hits)",
+        f"{status_label}: wrote {len(all_claims)} atomic claims from {len(chunks)} chunks "
+        f"in {performance['elapsed_seconds']}s ({performance['cache_hits']} cache hits); "
+        f"extraction completion is {completion['status']}",
         flush=True,
     )
-    return 0
+    for error in completion["errors"]:
+        print(f"ERROR: {error}", flush=True)
+    return 0 if completion["status"] == "complete" else 1
 
 
 if __name__ == "__main__":

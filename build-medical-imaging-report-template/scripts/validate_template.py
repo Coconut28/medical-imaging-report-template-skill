@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from _common import load_data, schema_errors, write_json
+from finalize_extraction import sha256 as extraction_artifact_sha256
+from finalize_extraction import validate_completion_file as validate_extraction_completion_file
 from finalize_search import sha256 as search_artifact_sha256
 from finalize_search import validate_completion_file
 
@@ -256,6 +259,7 @@ def validate_template(
     *,
     release: bool = False,
     search_completion_path: Optional[Path] = None,
+    extraction_completion_paths: Optional[List[Path]] = None,
 ) -> Dict[str, Any]:
     errors = schema_errors(data, "canonical-template.schema.json")
     warnings: List[str] = []
@@ -341,10 +345,15 @@ def validate_template(
 
     active_core = 0
     sourced_core = 0
+    field_referenced_claim_ids: Set[str] = set()
+    multi_claim_fields = 0
     for _, _, _, field in fields_with_sections:
         field_id = field["id"]
         refs = field["source_refs"]
         claim_refs = field.get("evidence_claim_refs", [])
+        field_referenced_claim_ids.update(claim_refs)
+        if len(claim_refs) > 1:
+            multi_claim_fields += 1
         if field["requiredness"] == "conditional" and not field.get("condition"):
             errors.append(f"fields.{field_id}: conditional field requires condition")
         if field.get("condition"):
@@ -465,6 +474,20 @@ def validate_template(
                 errors.append(
                     f"fields.{field_id}: clinical-core leaf requires at least one atomic report-content Claim"
                 )
+        if field_id in leaf_ids and field["data_type"] in {"string", "text"}:
+            suffix = field_id.split(".")[-1]
+            if suffix in NARRATIVE_SUFFIXES:
+                narrative_support = [
+                    claim for claim in referenced_claims
+                    if claim.get("extraction_mode") == "explicit"
+                    and str(claim.get("candidate_field", "")).casefold() in NARRATIVE_SUFFIXES
+                    and "narrative" in claim.get("coverage_tags", [])
+                ]
+                if not narrative_support:
+                    errors.append(
+                        f"fields.{field_id}: narrative free text requires an explicit atomic Claim "
+                        "tagged narrative; free text cannot substitute for unmodeled structures or facets"
+                    )
 
         resolved_sources = []
         for ref in refs:
@@ -558,6 +581,25 @@ def validate_template(
                         f"evidence claim {claim['claim_id']}: {reason}; split the source content into atomic Claims"
                     )
 
+    claims_by_source = {
+        source_id: [claim for claim in evidence_claims if claim.get("source_id") == source_id]
+        for source_id in source_by_id
+    }
+    conflict_claim_ids = {
+        claim_id for conflict in data["conflicts"] for claim_id in conflict.get("claim_ids", [])
+    }
+    field_or_conflict_claim_ids = field_referenced_claim_ids | conflict_claim_ids
+    field_claim_sources = {
+        claim_by_id[claim_id]["source_id"]
+        for claim_id in field_or_conflict_claim_ids
+        if claim_id in claim_by_id
+    }
+    for source_id, rows in claims_by_source.items():
+        if not rows:
+            errors.append(f"source {source_id}: retained source has zero evidence claims")
+        if source_id not in field_claim_sources:
+            errors.append(f"source {source_id}: retained source is not used by any field or field conflict")
+
     leaf_required_claims = [
         claim for claim in evidence_claims
         if claim.get("claim_type") in LEAF_REQUIRED_CLAIM_TYPES
@@ -641,6 +683,39 @@ def validate_template(
                 )
             elif search_artifact_sha256(search_completion_path) != search_completion.get("completion_sha256"):
                 errors.append("release gate: template search-completion hash does not match supplied artifact")
+        extraction_completion = data["quality"].get("extraction_completion", {})
+        if extraction_completion.get("status") != "complete":
+            errors.append("release gate: verified evidence extraction completion is required")
+        elif not extraction_completion_paths:
+            errors.append("release gate: --extraction-completion is required to verify evidence extraction")
+        else:
+            completion_hashes: List[str] = []
+            completed_sources: Set[str] = set()
+            extracted_claim_ids: Set[str] = set()
+            for path in extraction_completion_paths:
+                extraction_validation = validate_extraction_completion_file(path, require_complete=True)
+                if not extraction_validation["valid"]:
+                    errors.extend(
+                        f"release gate extraction completion {path}: {message}"
+                        for message in extraction_validation["errors"]
+                    )
+                    continue
+                completion_hashes.append(extraction_artifact_sha256(path))
+                completed_sources.update(extraction_validation["data"].get("source_metrics", {}))
+                claims_path = extraction_validation["artifact_paths"]["claims"]
+                for line in claims_path.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        extracted_claim_ids.add(str(json.loads(line).get("claim_id", "")))
+            if sorted(completion_hashes) != sorted(extraction_completion.get("completion_sha256s", [])):
+                errors.append("release gate: template extraction-completion hashes do not match supplied artifacts")
+            if completed_sources != set(source_by_id):
+                errors.append("release gate: extraction completions do not cover every retained source")
+            missing_canonical_claims = sorted(set(claim_by_id) - extracted_claim_ids)
+            if missing_canonical_claims:
+                errors.append(
+                    "release gate: canonical claims are absent from extraction-completion artifacts: "
+                    + ", ".join(missing_canonical_claims[:20])
+                )
 
     metrics.update(
         {
@@ -665,10 +740,24 @@ def validate_template(
                 field["id"] in leaf_ids and field["data_type"] in {"string", "text"}
                 for field in fields
             ),
+            "structured_leaf_fields": sum(
+                field["id"] in leaf_ids and field["data_type"] not in {"string", "text"}
+                for field in fields
+            ),
+            "structured_leaf_ratio": (
+                sum(
+                    field["id"] in leaf_ids and field["data_type"] not in {"string", "text"}
+                    for field in fields
+                ) / len(leaf_ids) if leaf_ids else 1.0
+            ),
+            "multi_claim_fields": multi_claim_fields,
+            "sources_used_by_fields": len(field_claim_sources),
+            "source_field_utilization": len(field_claim_sources) / len(sources) if sources else 0.0,
             "compound_leaf_fields": sum(bool(compound_leaf_reasons(field)) for field in fields),
             "unresolved_conflicts": counted_unresolved,
             "languages": languages,
             "search_completion_status": completion_status,
+            "extraction_completion_status": data["quality"].get("extraction_completion", {}).get("status", "missing"),
         }
     )
     return {"valid": not errors, "errors": errors, "warnings": warnings, "metrics": metrics}
@@ -678,8 +767,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("template", type=Path)
     parser.add_argument("--report", type=Path)
-    parser.add_argument("--release", action="store_true", help="Apply package release gates, including hashed search completion.")
+    parser.add_argument("--release", action="store_true", help="Apply package release gates, including hashed search and extraction completion.")
     parser.add_argument("--search-completion", type=Path, help="Search-completion artifact required by --release for clinical-core templates.")
+    parser.add_argument("--extraction-completion", type=Path, action="append", default=[], help="Extraction-completion artifact(s) required by --release for clinical-core templates.")
     args = parser.parse_args()
 
     try:
@@ -688,6 +778,7 @@ def main() -> int:
             args.template.resolve().parent,
             release=args.release,
             search_completion_path=args.search_completion,
+            extraction_completion_paths=args.extraction_completion,
         )
     except Exception as exc:
         result = {"valid": False, "errors": [str(exc)], "warnings": [], "metrics": {}}

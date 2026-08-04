@@ -234,11 +234,109 @@ class LLMRuntime:
                 "reason": "deterministic mock identity mapping",
             } for item in candidates]}
         if task == "evidence_extraction":
-            return {"claims": []}
+            marker = "CHUNK_METADATA_JSON:\n"
+            metadata = json.loads(
+                user_prompt.split(marker, 1)[1].split("\n\nSOURCE_CHUNK:", 1)[0]
+            )
+            local_id = re.sub(r"[^a-z0-9]+", "_", metadata["chunk_id"].lower()).strip("_")
+            return {"claims": [{
+                "local_claim_id": f"{local_id}_statement",
+                "claim_type": "field_requirement",
+                "candidate_path": ["synthetic", "source_content"],
+                "candidate_field": f"{local_id}_statement",
+                "definition": "Synthetic reportable source statement.",
+                "requirement_level": "recommended",
+                "data_type": "text",
+                "cardinality": "0..1",
+                "laterality": "none",
+                "unit": "",
+                "allowed_values": [],
+                "measurement_method": "",
+                "reference_standard": "",
+                "threshold": "",
+                "activation_condition": "",
+                "dependencies": [],
+                "scenario_scope": {},
+                "exclusions": [],
+                "paraphrase": "Record the synthetic source statement.",
+                "supporting_excerpt": "Synthetic source chunk",
+                "extraction_mode": "explicit",
+                "confidence": 1.0,
+                "coverage_tags": ["field"],
+            }]}
         if task == "evidence_coverage_audit":
-            return {"coverage_units": [], "missing_claims": [], "coverage_complete": True, "unresolved_ambiguities": []}
+            marker = "EXISTING_CLAIMS_JSON:\n"
+            claims = json.loads(
+                user_prompt.split(marker, 1)[1].split("\n\nMISSING_CLAIM_CONTRACT:", 1)[0]
+            )
+            return {
+                "coverage_units": [{
+                    "unit_id": f"mock_unit_{index}",
+                    "supporting_excerpt": claim.get("evidence_excerpt", "synthetic source chunk"),
+                    "semantic_role": "field",
+                    "covered_by": [claim["claim_id"]],
+                    "decision": "covered",
+                    "reason": "Deterministic mock coverage.",
+                } for index, claim in enumerate(claims, start=1)],
+                "missing_claims": [], "coverage_complete": True, "unresolved_ambiguities": [],
+            }
         if task == "evidence_verification":
-            return {"decisions": []}
+            marker = "CANDIDATE_CLAIMS_JSON:\n"
+            claims = json.loads(
+                user_prompt.split(marker, 1)[1].split("\n\nOUTPUT_CONTRACT:", 1)[0]
+            )
+            return {"decisions": [{
+                "local_claim_id": claim["claim_id"].split(".")[-1],
+                "decision": "accept",
+                "reason": "Deterministic mock verification.",
+                "revised_claim": {},
+                "split_claims": [],
+            } for claim in claims]}
+        if task == "claim_consolidation":
+            fingerprint = user_prompt.split("CLAIM_CONSOLIDATION_RUN_FINGERPRINT:\n", 1)[1].splitlines()[0].strip()
+            blocks = json.loads(
+                user_prompt.split("CLAIM_BLOCKS_JSON:\n", 1)[1].split("\n\nOUTPUT_CONTRACT:", 1)[0]
+            )
+            mappings = []
+            for block in blocks:
+                for row in block["representatives"]:
+                    field = str(row.get("candidate_field") or "unspecified")
+                    mappings.append({
+                        "block_id": block["block_id"],
+                        "representative_id": row["representative_id"],
+                        "canonical_path": row.get("candidate_path") or ["unspecified"],
+                        "canonical_field": field,
+                        "canonical_definition": row.get("definition") or field,
+                        "merge_group": field,
+                        "concept_group": field,
+                        "relationship": "equivalent",
+                        "conflict_dimensions": [],
+                        "reason": "Deterministic mock identity consolidation.",
+                    })
+            return {"claim_consolidation_run_fingerprint": fingerprint, "mappings": mappings}
+        if task == "evidence_reconciliation":
+            fingerprint = user_prompt.split("TREE_PLAN_RUN_FINGERPRINT:\n", 1)[1].splitlines()[0].strip()
+            request = json.loads(user_prompt.split("REQUEST_JSON:\n", 1)[1].split("\n\nCOMPACT_CANONICAL_CLAIM_GROUPS_JSON:", 1)[0])
+            groups = json.loads(
+                user_prompt.split("COMPACT_CANONICAL_CLAIM_GROUPS_JSON:\n", 1)[1].split("\n\nCLAIM_CONFLICTS_JSON:", 1)[0]
+            )
+            languages = request.get("localization", {}).get("output_languages", ["en"])
+            section_labels = {language: ("影像所见" if language == "zh-CN" else "Findings") for language in languages}
+            nodes = []
+            for index, group in enumerate(groups, start=1):
+                field = re.sub(r"[^a-z0-9_]+", "_", str(group.get("candidate_field") or f"field_{index}").lower()).strip("_")
+                node_id = f"findings.synthetic.{field}_{index}"
+                nodes.append({
+                    "node_id": node_id, "section_id": "findings", "parent_id": None,
+                    "node_kind": "leaf", "labels": {language: field.replace("_", " ") for language in languages},
+                    "claim_group_ids": [group["canonical_claim_id"]],
+                })
+            return {
+                "tree_plan_run_fingerprint": fingerprint, "tree_version": "1.0",
+                "template_title": {language: "Synthetic structured report" for language in languages},
+                "sections": [{"id": "findings", "order": 1, "labels": section_labels}],
+                "nodes": nodes, "conflict_placements": [], "unplaced_claim_group_ids": [],
+            }
         return {}
 
     def call_json(

@@ -14,7 +14,7 @@ from _common import SKILL_ROOT
 from llm_runtime import LLMRuntime
 
 
-TASKS = ["search_planning", "candidate_screening", "evidence_extraction", "evidence_coverage_audit", "evidence_verification", "evidence_reconciliation", "observation_extraction", "concept_normalization", "global_concept_normalization"]
+TASKS = ["search_planning", "candidate_screening", "evidence_extraction", "evidence_coverage_audit", "evidence_verification", "claim_consolidation", "evidence_reconciliation", "observation_extraction", "concept_normalization", "global_concept_normalization"]
 
 
 def load_registry() -> Dict[str, Any]:

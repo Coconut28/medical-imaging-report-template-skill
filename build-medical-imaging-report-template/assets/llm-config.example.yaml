@@ -19,6 +19,9 @@ tasks:
   evidence_verification:
     provider: anthropic
     model: claude-opus-5
+  claim_consolidation:
+    provider: anthropic
+    model: claude-opus-5
   evidence_reconciliation:
     provider: anthropic
     model: claude-opus-5

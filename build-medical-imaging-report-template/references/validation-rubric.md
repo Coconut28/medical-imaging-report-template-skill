@@ -7,6 +7,9 @@ The validator must fail on:
 - JSON Schema violations;
 - any canonical version other than schema 2.0;
 - empty or missing saved source artifacts or atomic evidence Claims;
+- missing, incomplete, stale, or hash-mismatched extraction completion, including skipped chunks, unresolved coverage units, unreviewed Claims, or a retained source with zero Claims;
+- missing, incomplete, stale, or hash-mismatched Claim consolidation, a raw Claim mapped zero or multiple times, or a canonical Claim group's source union that differs from its member Claims;
+- a stale compact tree-plan fingerprint, a canonical Claim group placed zero or multiple times, an unresolved group at release, a parent cycle, or an atomic report-content group placed only on a structural node;
 - incomplete or unverifiable search completion at release time;
 - pending candidate screening, unfinished official queries, missing backward/forward citation chasing, or citation discoveries absent from the candidate/screening ledgers;
 - a current-plan scholarly search that exceeds 25 results, one page, or four query families per backend/bucket, or whose audited per-bucket/global cap does not match the plan;
@@ -33,10 +36,14 @@ The validator must fail on:
 - multiple atomic candidate identities merged into one leaf;
 - an atomic report-content Claim mapped only to a grouping parent rather than a typed leaf;
 - a clinical-core leaf supported only by section/definition Claims;
+- a retained source with no Claim used by any field or field conflict;
+- a verified atomic report-content Claim discarded by reconciliation;
+- compatible multi-source Claims with the same atomic identity split across disjoint leaves;
+- narrative free text without an explicit source Claim tagged `narrative`;
 - a purported atomic Claim that still enumerates multiple independently recordable items;
 - a target leaf that discards a multi-level candidate anatomy/semantic path.
 
-The validation report must expose `leaf_fields`, `open_text_leaf_fields`, `compound_leaf_fields`, `atomic_leaf_claims`, `atomic_leaf_coverage`, and `search_completion_status`. A non-empty template with zero atomic leaf Claims reports coverage `0.0`, not vacuous full coverage. Release requires `compound_leaf_fields: 0`, `atomic_leaf_coverage: 1.0`, `quality.search_completion.status: complete`, and a supplied `search-completion.json` whose SHA-256 matches the template and whose underlying artifacts still validate. Run `validate_template.py template.yaml --release --search-completion search-completion.json`.
+The validation report must expose `leaf_fields`, `structured_leaf_fields`, `structured_leaf_ratio`, `open_text_leaf_fields`, `compound_leaf_fields`, `multi_claim_fields`, `source_field_utilization`, `atomic_leaf_claims`, `atomic_leaf_coverage`, and search/extraction completion status. A non-empty template with zero atomic leaf Claims reports coverage `0.0`, not vacuous full coverage. Release requires `compound_leaf_fields: 0`, `atomic_leaf_coverage: 1.0`, complete search and extraction status, and supplied completion artifacts whose SHA-256 values match the template and whose underlying artifacts still validate.
 
 Warnings should cover unknown license status, unknown source currency, unverified terminology mapping, or incomplete language definitions.
 
