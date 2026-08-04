@@ -9,6 +9,8 @@ The validator must fail on:
 - empty or missing saved source artifacts or atomic evidence Claims;
 - incomplete or unverifiable search completion at release time;
 - pending candidate screening, unfinished official queries, missing backward/forward citation chasing, or citation discoveries absent from the candidate/screening ledgers;
+- a current-plan scholarly search that exceeds 25 results, one page, or four query families per backend/bucket, or whose audited per-bucket/global cap does not match the plan;
+- a screening ledger that mixes run fingerprints, lacks a prompt/model/policy fingerprint, or assigns a candidate to a channel different from the unified deduplicated pool; the screening runner must persistently invalidate stale fingerprints before exporting or calling new work;
 - a retained source that is not mapped to a screened-in matching candidate;
 - duplicate section, field, source, or conflict IDs;
 - unresolved source references;

@@ -34,6 +34,7 @@ import preflight as preflight_module
 from prompt_pack import get_prompt
 from render_template import render_package
 import search_sources as search_sources_module
+import screen_candidates as screen_candidates_module
 from search_sources import candidate as search_candidate
 from search_sources import deduplicate_candidates
 from validate_request import validate_request
@@ -353,6 +354,7 @@ def make_search_gate_fixture(base_dir: Path, search_plan: dict, template: dict) 
     candidates_path = search_dir / "candidates.deduplicated.jsonl"
     screening_path = search_dir / "screening-ledger.csv"
     official_path = search_dir / "official-web-queries.jsonl"
+    source_index_path = search_dir / "source-index.yaml"
     citation_path = search_dir / "citation-chasing-ledger.jsonl"
     completion_path = search_dir / "search-completion.json"
     write_json(plan_path, search_plan)
@@ -368,6 +370,31 @@ def make_search_gate_fixture(base_dir: Path, search_plan: dict, template: dict) 
     write_json(summary_path, {
         "all_bucket_discovery_targets_met": True,
         "unique_candidates": 1,
+        "unique_candidates_before_academic_cap": 1,
+        "performance": {
+            "selected_backends": ["pubmed", "europe_pmc", "crossref"],
+            "results_per_query": 25,
+            "max_pages_per_query": 1,
+            "max_queries_per_bucket": 4,
+        },
+        "academic_candidate_cap": {
+            "policy": search_plan["retrieval_policy"]["academic_candidate_limits"],
+            "academic_candidates_before_cap": 1,
+            "academic_candidates_after_cap": 1,
+            "candidates_preserved_outside_academic_cap": 0,
+            "total_candidates_after_cap": 1,
+            "dropped_by_academic_cap": 0,
+            "per_bucket": {
+                bucket["bucket"]: {
+                    "before_cap": 1 if bucket["bucket"] == "modality_or_procedure_standard" else 0,
+                    "after_cap": 1 if bucket["bucket"] == "modality_or_procedure_standard" else 0,
+                    "limit": 80 if bucket["bucket"] in {"structured_template_evidence", "ai_template_methods"} else 60,
+                    "query_family_reserves": 1 if bucket["bucket"] == "modality_or_procedure_standard" else 0,
+                }
+                for bucket in search_plan["buckets"]
+                if bucket.get("status") != "not_applicable"
+            },
+        },
         "official_web_queries_pending": 0,
         "official_web_queries_completed": len(official_rows),
         "buckets": {
@@ -379,7 +406,8 @@ def make_search_gate_fixture(base_dir: Path, search_plan: dict, template: dict) 
     candidates_path.write_text(json.dumps(candidates[0], ensure_ascii=False) + "\n", encoding="utf-8")
     columns = [
         "candidate_id", "title", "year", "doi", "pmid", "pmcid", "url", "matched_buckets", "discovered_by",
-        "source_type_screen", "authority_tier_screen", "current_status_screen", "decision", "exclusion_reason", "reviewer_notes",
+        "screening_channel", "screening_run_fingerprint", "source_type_screen", "authority_tier_screen",
+        "current_status_screen", "decision", "reason_code", "screening_confidence", "exclusion_reason", "reviewer_notes",
     ]
     with screening_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
@@ -391,10 +419,14 @@ def make_search_gate_fixture(base_dir: Path, search_plan: dict, template: dict) 
             "url": source["url"],
             "matched_buckets": "modality_or_procedure_standard",
             "discovered_by": "pubmed",
+            "screening_channel": "scholarly",
+            "screening_run_fingerprint": "a" * 64,
             "source_type_screen": source["source_type"],
             "authority_tier_screen": source["authority_tier"],
             "current_status_screen": source["status"],
             "decision": "include",
+            "reason_code": "directly_relevant",
+            "screening_confidence": "1.0",
             "exclusion_reason": "",
             "reviewer_notes": "Synthetic retained seed.",
         })
@@ -402,6 +434,17 @@ def make_search_gate_fixture(base_dir: Path, search_plan: dict, template: dict) 
         "".join(json.dumps(item) + "\n" for item in official_rows),
         encoding="utf-8",
     )
+    selections = [{
+        "source_id": source["source_id"],
+        "candidate_id": candidate_id,
+        "selection_reason": "Synthetic current tier-B standard retained after screening.",
+    }]
+    source_index_path.write_text(yaml.safe_dump({
+        "sources": template["sources"],
+        "source_artifacts": template["source_artifacts"],
+        "source_selections": selections,
+        "source_bucket_coverage": template["quality"]["source_bucket_coverage"],
+    }, allow_unicode=True, sort_keys=False), encoding="utf-8")
     citation_path.write_text(json.dumps({
         "seed_candidate_id": candidate_id,
         "backward_status": "completed",
@@ -423,15 +466,11 @@ def make_search_gate_fixture(base_dir: Path, search_plan: dict, template: dict) 
         candidates_path=candidates_path,
         screening_path=screening_path,
         official_queries_path=official_path,
+        source_index_path=source_index_path,
         citation_ledger_path=citation_path,
         output_path=completion_path,
     )
     write_json(completion_path, completion)
-    selections = [{
-        "source_id": source["source_id"],
-        "candidate_id": candidate_id,
-        "selection_reason": "Synthetic current tier-B standard retained after screening.",
-    }]
     return completion_path, completion, candidates, selections
 
 
@@ -494,7 +533,17 @@ def main() -> int:
         require(template_result["metrics"]["evidence_claims"] == len(template["evidence_claims"]), "synthetic fixture lost atomic claims")
         search_plan = build_search_plan(request)
         require(len(search_plan["buckets"]) == 9, "unexpected search bucket count")
-        require(search_plan["plan_version"] == "1.1", "backend-aware search plan version was not emitted")
+        require(search_plan["buckets"][0]["bucket"] == "structured_template_evidence", "existing structured templates are not searched first")
+        require(search_plan["plan_version"] == "1.2", "capped backend-aware search plan version was not emitted")
+        require(search_plan["retrieval_policy"]["default_results_per_query"] == 25, "per-query academic result limit changed")
+        require(search_plan["retrieval_policy"]["default_max_pages_per_query"] == 1, "academic search exceeded one default result page")
+        require(search_plan["retrieval_policy"]["default_max_queries_per_bucket"] == 4, "academic search exceeded four query families per bucket")
+        require(search_plan["retrieval_policy"]["academic_candidate_limits"] == {
+            "ordinary_bucket": 60,
+            "template_method_bucket": 80,
+            "global_unique": 600,
+            "reserve_per_query_family": 5,
+        }, "academic candidate limits changed")
         for bucket in search_plan["buckets"]:
             require(len(bucket["queries"]) >= 3, f"{bucket['bucket']} has too few deterministic query families")
             require(set(search_plan["retrieval_policy"]["default_backends"]) <= set(bucket["database_queries"]), f"{bucket['bucket']} lost database-specific queries")
@@ -524,6 +573,7 @@ def main() -> int:
             "--candidates", str(completion_artifacts["candidates"]),
             "--screening-ledger", str(completion_artifacts["screening_ledger"]),
             "--official-queries", str(completion_artifacts["official_queries"]),
+            "--source-index", str(completion_artifacts["source_index"]),
             "--citation-ledger", str(completion_artifacts["citation_ledger"]),
             "--output", str(cli_completion_path),
         ], check=False, capture_output=True, text=True)
@@ -551,11 +601,27 @@ def main() -> int:
             candidates_path=completion_artifacts["candidates"],
             screening_path=pending_screening_path,
             official_queries_path=completion_artifacts["official_queries"],
+            source_index_path=completion_artifacts["source_index"],
             citation_ledger_path=completion_artifacts["citation_ledger"],
             output_path=output_dir / "pending-search-completion.json",
         )
         require(pending_completion["status"] == "incomplete", "pending screening decisions closed the search gate")
         require(not pending_completion["gates"]["all_candidates_screened"], "pending screening was not exposed by gate metrics")
+        excessive_summary = load_data(completion_artifacts["search_summary"])
+        excessive_summary["performance"]["results_per_query"] = 26
+        excessive_summary_path = output_dir / "excessive-search-summary.json"
+        write_json(excessive_summary_path, excessive_summary)
+        excessive_completion = build_completion(
+            search_plan_path=completion_artifacts["search_plan"],
+            search_summary_path=excessive_summary_path,
+            candidates_path=completion_artifacts["candidates"],
+            screening_path=completion_artifacts["screening_ledger"],
+            official_queries_path=completion_artifacts["official_queries"],
+            source_index_path=completion_artifacts["source_index"],
+            citation_ledger_path=completion_artifacts["citation_ledger"],
+            output_path=output_dir / "excessive-search-completion.json",
+        )
+        require(excessive_completion["status"] == "incomplete", "search execution above the plan cap closed the search gate")
         empty_citation_path = output_dir / "empty-citation-ledger.jsonl"
         empty_citation_path.write_text("", encoding="utf-8")
         missing_citation_completion = build_completion(
@@ -564,11 +630,67 @@ def main() -> int:
             candidates_path=completion_artifacts["candidates"],
             screening_path=completion_artifacts["screening_ledger"],
             official_queries_path=completion_artifacts["official_queries"],
+            source_index_path=completion_artifacts["source_index"],
             citation_ledger_path=empty_citation_path,
             output_path=output_dir / "missing-citation-search-completion.json",
         )
         require(missing_citation_completion["status"] == "incomplete", "missing citation chasing closed the search gate")
         require(not missing_citation_completion["gates"]["citation_chasing_complete"], "missing citation chasing was not exposed by gate metrics")
+
+        nonretained = search_candidate(
+            title="Synthetic relevant but non-retained template study",
+            published_date="2025",
+            doi="10.1234/nonretained-template",
+        )
+        nonretained["provenance"] = [{
+            "backend": "pubmed", "bucket": "structured_template_evidence",
+            "query": "synthetic retained seed test", "query_family": 1, "rank": 2,
+        }]
+        nonretained = deduplicate_candidates([nonretained])[0]
+        candidates_with_nonretained = search_candidates + [nonretained]
+        candidates_with_nonretained_path = output_dir / "candidates-with-nonretained.jsonl"
+        search_sources_module.write_jsonl(candidates_with_nonretained_path, candidates_with_nonretained)
+        screening_with_nonretained_path = output_dir / "screening-with-nonretained.csv"
+        with completion_artifacts["screening_ledger"].open(encoding="utf-8", newline="") as handle:
+            retained_screening_rows = list(csv.DictReader(handle))
+        nonretained_screening = dict(retained_screening_rows[0])
+        nonretained_screening.update({
+            "candidate_id": nonretained["candidate_id"],
+            "title": nonretained["title"],
+            "doi": nonretained["doi"],
+            "matched_buckets": "structured_template_evidence",
+            "source_type_screen": "peer_reviewed_study",
+            "authority_tier_screen": "F",
+            "current_status_screen": "unknown",
+            "decision": "include",
+            "reason_code": "directly_relevant",
+            "reviewer_notes": "Relevant at screening but not retained after full-text review.",
+        })
+        with screening_with_nonretained_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(retained_screening_rows[0]))
+            writer.writeheader()
+            writer.writerows(retained_screening_rows + [nonretained_screening])
+        nonretained_summary = load_data(completion_artifacts["search_summary"])
+        nonretained_summary["unique_candidates"] = 2
+        nonretained_summary["unique_candidates_before_academic_cap"] = 2
+        nonretained_summary["academic_candidate_cap"]["academic_candidates_before_cap"] = 2
+        nonretained_summary["academic_candidate_cap"]["academic_candidates_after_cap"] = 2
+        nonretained_summary["academic_candidate_cap"]["total_candidates_after_cap"] = 2
+        nonretained_summary["academic_candidate_cap"]["per_bucket"]["structured_template_evidence"].update({"before_cap": 1, "after_cap": 1})
+        nonretained_summary_path = output_dir / "summary-with-nonretained.json"
+        write_json(nonretained_summary_path, nonretained_summary)
+        retained_seed_completion = build_completion(
+            search_plan_path=completion_artifacts["search_plan"],
+            search_summary_path=nonretained_summary_path,
+            candidates_path=candidates_with_nonretained_path,
+            screening_path=screening_with_nonretained_path,
+            official_queries_path=completion_artifacts["official_queries"],
+            source_index_path=completion_artifacts["source_index"],
+            citation_ledger_path=completion_artifacts["citation_ledger"],
+            output_path=output_dir / "retained-seed-search-completion.json",
+        )
+        require(retained_seed_completion["status"] == "complete", "a non-retained screening include incorrectly required citation chasing")
+        require(nonretained["candidate_id"] not in retained_seed_completion["required_citation_seed_ids"], "screening include still created a citation seed")
 
         duplicate_a = search_candidate(title="Synthetic structured radiology reporting study", published_date="2025", doi="10.1234/SYNTHETIC", pmid="123")
         duplicate_b = search_candidate(title="Synthetic structured radiology reporting study.", published_date="2025-02-01", doi="https://doi.org/10.1234/synthetic")
@@ -577,6 +699,66 @@ def main() -> int:
         deduplicated = deduplicate_candidates([duplicate_a, duplicate_b])
         require(len(deduplicated) == 1, "cross-database DOI deduplication failed")
         require(deduplicated[0]["discovered_by"] == ["crossref", "pubmed"], "deduplication lost backend provenance")
+
+        capped_rows = []
+        for bucket, count in (("modality_or_procedure_standard", 75), ("structured_template_evidence", 95)):
+            for index in range(1, count + 1):
+                row = search_candidate(
+                    title=f"{'Template' if bucket == 'structured_template_evidence' else 'Modality'} item {index}",
+                    published_date="2025",
+                    doi=f"10.1234/{bucket}.{index}",
+                    backend_id=f"pubmed:{bucket}:{index}",
+                )
+                row["provenance"] = [{
+                    "backend": "pubmed", "bucket": bucket,
+                    "query": f"synthetic {bucket}", "query_family": (index % 4) + 1,
+                    "rank": index,
+                }]
+                capped_rows.append(row)
+        official_candidate = search_candidate(
+            title="Synthetic official web standard", published_date="2026",
+            url="https://example.org/official", backend_id="official:1",
+        )
+        official_candidate["provenance"] = [{
+            "backend": "official_web", "bucket": "modality_or_procedure_standard",
+            "query": "site:example.org synthetic", "query_family": 1, "rank": 1,
+        }]
+        capped_rows.append(official_candidate)
+        deduplicated_cap_input = deduplicate_candidates(capped_rows)
+        capped, cap_report = search_sources_module.cap_academic_candidates(deduplicated_cap_input, search_plan)
+        require(cap_report["per_bucket"]["modality_or_procedure_standard"]["after_cap"] == 60, "ordinary bucket academic cap failed")
+        require(cap_report["per_bucket"]["structured_template_evidence"]["after_cap"] == 80, "template bucket academic cap failed")
+        require(cap_report["academic_candidates_after_cap"] <= 600, "global academic cap failed")
+        require(any(row["title"] == "Synthetic official web standard" for row in capped), "web candidate was incorrectly consumed by academic cap")
+        require(any(row["screening_channel"] == "web" for row in capped), "web screening channel was not retained after unified deduplication")
+
+        class SyntheticPubMedClient:
+            def get_text(self, *args, **kwargs):
+                return """<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>12345</PMID><Article><Abstract><AbstractText Label=\"OBJECTIVE\">Build a structured report template.</AbstractText><AbstractText Label=\"RESULTS\">The template contains atomic fields.</AbstractText></Abstract></Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"""
+
+        pubmed_abstract_map = search_sources_module.pubmed_abstracts(
+            SyntheticPubMedClient(), ["12345"], {}, 0.0,
+        )
+        require("structured report template" in pubmed_abstract_map["12345"], "PubMed EFetch abstract enrichment failed")
+
+        class FailingAbstractPubMedClient:
+            def get_json(self, url, *args, **kwargs):
+                if "esearch.fcgi" in url:
+                    return {"esearchresult": {"idlist": ["12345"], "count": "1"}}
+                return {"result": {"12345": {
+                    "title": "Relevant structured imaging report",
+                    "authors": [], "articleids": [], "pubtype": ["Journal Article"],
+                    "pubdate": "2026",
+                }}}
+
+            def get_text(self, *args, **kwargs):
+                raise RuntimeError("synthetic EFetch outage")
+
+        title_only_rows, _, _ = search_sources_module.pubmed_page(
+            FailingAbstractPubMedClient(), "structured imaging report", 0, 25, "",
+        )
+        require(len(title_only_rows) == 1, "EFetch-only failure dropped a PubMed title candidate")
+        require(title_only_rows[0]["abstract_enrichment_status"] == "failed", "EFetch failure was not audited")
 
         def fake_query_backend(client, backend, query, page_size, max_pages, email):
             item = search_candidate(
@@ -1016,17 +1198,110 @@ def main() -> int:
         ], check=False, capture_output=True, text=True)
         require(agent_apply.returncode == 0, "agent-default search planning response import failed")
         agent_plan = load_data(agent_plan_path)
-        require(agent_plan["plan_version"] == "2.1" and agent_plan["llm_expansion"]["provider"] == "agent_default", "agent-default search expansion lost provenance")
+        require(agent_plan["plan_version"] == "2.2" and agent_plan["llm_expansion"]["provider"] == "agent_default", "agent-default search expansion lost provenance")
         extraction_prompt = get_prompt("evidence_extraction")
         require(get_prompt("search_planning")["version"] == "search-planning-v2", "old database-aware search prompt loaded")
         require(extraction_prompt["version"] == "evidence-extraction-v3", "old evidence prompt loaded")
         require(get_prompt("evidence_coverage_audit")["version"] == "evidence-coverage-audit-v2", "old coverage prompt loaded")
         require(get_prompt("evidence_reconciliation")["version"] == "evidence-reconciliation-v2", "old reconciliation prompt loaded")
         require("EXAMPLE 2" in extraction_prompt.get("few_shot_examples", ""), "evidence few-shot missing")
-        require(get_prompt("candidate_screening")["version"] == "candidate-screening-v1", "candidate screening prompt missing")
-
+        screening_prompt = get_prompt("candidate_screening")
+        require(screening_prompt["version"] == "candidate-screening-v2", "single-pass candidate screening prompt missing")
+        require("Example output:" in screening_prompt["system"] and "candidate_0123456789abcdef" in screening_prompt["system"], "candidate screening JSON example missing")
+        screening_context = screen_candidates_module.screening_context(search_plan)
+        screening_identity = {"provider": "mock", "model": "screen-v1"}
+        screening_fingerprint = screen_candidates_module.run_fingerprint(screening_prompt, screening_context, screening_identity)
+        changed_prompt = copy.deepcopy(screening_prompt)
+        changed_prompt["version"] = "candidate-screening-v2-test-change"
+        changed_policy_context = copy.deepcopy(screening_context)
+        changed_policy_context["academic_candidate_limits"]["global_unique"] = 599
+        require(screening_fingerprint != screen_candidates_module.run_fingerprint(changed_prompt, screening_context, screening_identity), "prompt change did not invalidate screening fingerprint")
+        require(screening_fingerprint != screen_candidates_module.run_fingerprint(screening_prompt, changed_policy_context, screening_identity), "policy change did not invalidate screening fingerprint")
+        require(screening_fingerprint != screen_candidates_module.run_fingerprint(screening_prompt, screening_context, {"provider": "mock", "model": "screen-v2"}), "model change did not invalidate screening fingerprint")
         screening_plan_path = output_dir / "screening-plan.json"
         write_json(screening_plan_path, search_plan)
+
+        channel_candidates = []
+        for backend, title, bucket in (
+            ("pubmed", "Synthetic scholarly template title", "structured_template_evidence"),
+            ("official_web", "Synthetic official web template title", "structured_template_evidence"),
+            ("crossref", "Synthetic broader guideline title", "modality_or_procedure_standard"),
+        ):
+            row = search_candidate(title=title, published_date="2026", url=f"https://example.org/{backend}", backend_id=f"{backend}:channel")
+            row["provenance"] = [{
+                "backend": backend, "bucket": bucket,
+                "query": "synthetic channel separation", "query_family": 1, "rank": 1,
+            }]
+            channel_candidates.append(row)
+        channel_candidates = deduplicate_candidates(channel_candidates)
+        search_sources_module.annotate_screening_priority(channel_candidates)
+        channel_candidates_path = output_dir / "channel-candidates.jsonl"
+        search_sources_module.write_jsonl(channel_candidates_path, channel_candidates)
+        channel_ledger_path = output_dir / "channel-screening-ledger.csv"
+        search_sources_module.write_screening_ledger(channel_ledger_path, channel_candidates)
+        channel_batches_path = output_dir / "channel-screening-batches.jsonl"
+        channel_prepare = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "screen_candidates.py"),
+            "--candidates", str(channel_candidates_path),
+            "--search-plan", str(screening_plan_path),
+            "--screening-ledger", str(channel_ledger_path),
+            "--prepare-only", str(channel_batches_path),
+            "--agent-model-id", "synthetic-agent-model", "--batch-size", "32",
+        ], check=False, capture_output=True, text=True)
+        require(channel_prepare.returncode == 0, "agent-default isolated screening manifests failed")
+        channel_batches = [json.loads(line) for line in channel_batches_path.read_text(encoding="utf-8").splitlines()]
+        require({batch["screening_channel"] for batch in channel_batches} == {"scholarly", "web"}, "web and scholarly candidates were mixed into one screening channel")
+        require(all(len({item["screening_channel"] for item in batch["candidates"]}) == 1 for batch in channel_batches), "a screening batch mixed web and scholarly candidates")
+        scholarly_batch = next(batch for batch in channel_batches if batch["screening_channel"] == "scholarly")
+        require("structured_template_evidence" in scholarly_batch["candidates"][0]["matched_buckets"], "existing template candidate was not screened before broader literature")
+        require(all(batch["isolation"]["fresh_context_required"] and not batch["isolation"]["conversation_history_allowed"] for batch in channel_batches), "agent-default screening manifest did not require isolation")
+        manifest_fingerprint = channel_batches[0]["screening_run_fingerprint"]
+        imported_response_path = output_dir / "screening-import-response.jsonl"
+        search_sources_module.write_jsonl(imported_response_path, [{
+            "screening_run_fingerprint": manifest_fingerprint,
+            "decisions": [{
+                "candidate_id": row["candidate_id"], "decision": "include",
+                "reason_code": "plausibly_relevant", "source_type_screen": "peer_reviewed_study",
+                "authority_tier_screen": "F", "current_status_screen": "unknown",
+                "exclusion_reason": "", "reviewer_notes": "Synthetic isolated response.",
+                "confidence": 0.9,
+            } for row in channel_candidates],
+        }])
+        require(
+            len(screen_candidates_module.imported_decisions([imported_response_path], manifest_fingerprint)) == 3,
+            "current agent-default screening decisions were not importable",
+        )
+        channel_import = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "screen_candidates.py"),
+            "--candidates", str(channel_candidates_path),
+            "--search-plan", str(screening_plan_path),
+            "--screening-ledger", str(channel_ledger_path),
+            "--decisions-jsonl", str(imported_response_path),
+            "--agent-model-id", "synthetic-agent-model",
+        ], check=False, capture_output=True, text=True)
+        require(channel_import.returncode == 0, "current isolated decisions failed CLI import")
+        stale_import_rejected = False
+        try:
+            screen_candidates_module.imported_decisions([imported_response_path], "f" * 64)
+        except ValueError:
+            stale_import_rejected = True
+        require(stale_import_rejected, "stale agent-default decisions bypassed the run fingerprint")
+        changed_agent_prepare = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "screen_candidates.py"),
+            "--candidates", str(channel_candidates_path),
+            "--search-plan", str(screening_plan_path),
+            "--screening-ledger", str(channel_ledger_path),
+            "--prepare-only", str(output_dir / "changed-agent-screening-batches.jsonl"),
+            "--agent-model-id", "synthetic-agent-model-v2",
+        ], check=False, capture_output=True, text=True)
+        require(changed_agent_prepare.returncode == 0, "changed agent model failed to prepare replacement screening")
+        with channel_ledger_path.open(encoding="utf-8", newline="") as handle:
+            invalidated_rows = list(csv.DictReader(handle))
+        require(
+            all(row["decision"] not in {"include", "exclude"} for row in invalidated_rows),
+            "agent model change did not persistently invalidate old decisions before new work",
+        )
+
         import_only_output = output_dir / "import-only-search"
         import_only_run = subprocess.run([
             sys.executable, str(SKILL_ROOT / "scripts" / "search_sources.py"),
@@ -1036,6 +1311,12 @@ def main() -> int:
         require(import_only_run.returncode == 0, "search import-only CLI attempted a required backend call")
         import_only_summary = load_data(import_only_output / "search-summary.json")
         require(import_only_summary["performance"]["network_query_jobs"] == 0, "import-only search reported network jobs")
+        excessive_search = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "search_sources.py"),
+            str(screening_plan_path), "--output-dir", str(output_dir / "excessive-search"),
+            "--import-only", "--page-size", "26",
+        ], check=False, capture_output=True, text=True)
+        require(excessive_search.returncode != 0, "current plan allowed an override beyond the academic search cap")
         screening_run = subprocess.run([
             sys.executable, str(SKILL_ROOT / "scripts" / "screen_candidates.py"),
             "--candidates", str(search_output / "candidates.deduplicated.jsonl"),
@@ -1058,6 +1339,25 @@ def main() -> int:
         require(screening_cached.returncode == 0, "cached screening rerun failed")
         screening_performance = json.loads((search_output / "screening-performance.json").read_text(encoding="utf-8"))
         require(screening_performance["cache_hits"] == 1, "candidate screening cache did not resume completed work")
+        first_screening_fingerprint = screening_performance["screening_run_fingerprint"]
+        changed_model_config = copy.deepcopy(mock_config)
+        changed_model_config["default_route"]["model"] = "deterministic-test-v2"
+        changed_model_config["tasks"]["candidate_screening"]["model"] = "deterministic-test-v2"
+        changed_model_config_path = output_dir / "llm-config-screening-model-v2.yaml"
+        changed_model_config_path.write_text(
+            yaml.safe_dump(changed_model_config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
+        changed_model_screening = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "screen_candidates.py"),
+            "--candidates", str(search_output / "candidates.deduplicated.jsonl"),
+            "--search-plan", str(screening_plan_path),
+            "--screening-ledger", str(search_output / "screening-ledger.csv"),
+            "--llm-config", str(changed_model_config_path), "--batch-size", "1",
+        ], check=False, capture_output=True, text=True)
+        require(changed_model_screening.returncode == 0, "screening model change did not trigger an automatic rerun")
+        changed_model_performance = json.loads((search_output / "screening-performance.json").read_text(encoding="utf-8"))
+        require(changed_model_performance["automatic_policy_invalidations"] == 1, "screening model change reused a stale terminal decision")
+        require(changed_model_performance["screening_run_fingerprint"] != first_screening_fingerprint, "screening model was absent from the run fingerprint")
 
         extraction_chunks_path = output_dir / "parallel-extraction.chunks.jsonl"
         extraction_chunks_path.write_text("".join(json.dumps({
@@ -1106,7 +1406,7 @@ def main() -> int:
 
         expanded_plan = expand_search_plan(request, runtime)
         require(len(expanded_plan["buckets"]) == 9 and expanded_plan["llm_expansion"]["mandatory_buckets_preserved"], "LLM expansion deleted a bucket")
-        require(expanded_plan["plan_version"] == "2.1", "expanded search plan version was not updated")
+        require(expanded_plan["plan_version"] == "2.2", "expanded search plan version was not updated")
 
         remote_config = make_config("openai", "gpt-5-mini")
         remote_config_path = output_dir / "remote-llm-config.yaml"
@@ -1159,8 +1459,8 @@ def main() -> int:
         require(blocked["install_options"] and not blocked["installation_performed"], "blocked preflight did not preserve authorization")
 
     print(
-        "PASS: generated synthetic request/schema/rendering, 9 guarded search buckets, multi-backend discovery/deduplication, interview, "
-        "source/condition/cycle/artifact gates, hashed search completion with full screening and citation chasing, "
+        "PASS: generated synthetic request/schema/rendering, 9 guarded search buckets, capped rank-fused multi-backend discovery, PubMed abstract enrichment, interview, "
+        "source/condition/cycle/artifact gates, isolated channel-separated single-pass screening with automatic policy invalidation, hashed search completion and citation chasing, "
         "canonical source selection, evidence verification and coverage, deterministic compiler "
         "Claim accounting, schema-2-only atomic granularity/type/value/unit/hierarchy gates, "
         "traceable doctor HTML, permission-gated preflight, PHI privacy gate, and "

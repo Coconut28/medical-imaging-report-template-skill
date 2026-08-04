@@ -12,6 +12,7 @@ import re
 import threading
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -25,7 +26,12 @@ from _common import load_data, write_json
 
 BACKENDS = ("pubmed", "europe_pmc", "crossref", "openalex")
 DEFAULT_BACKENDS = ("pubmed", "europe_pmc", "crossref")
-USER_AGENT = "medical-imaging-report-template-skill/0.4 (research-only evidence discovery)"
+USER_AGENT = "medical-imaging-report-template-skill/0.5 (research-only evidence discovery)"
+WEB_BACKENDS = {"official_web"}
+CAP_EXEMPT_BACKENDS = {
+    "backward_citation", "forward_citation", "user_seed", "institutional_library",
+}
+TEMPLATE_METHOD_BUCKETS = {"structured_template_evidence", "ai_template_methods"}
 
 
 def utc_now() -> str:
@@ -164,6 +170,76 @@ class HttpClient:
             return data
         raise RuntimeError(f"{backend} request failed after retries")
 
+    def get_text(
+        self,
+        url: str,
+        params: Dict[str, Any],
+        *,
+        backend: str,
+        minimum_interval: float = 0.15,
+        retries: int = 3,
+    ) -> str:
+        for attempt in range(retries):
+            self._wait_for_slot(backend, minimum_interval)
+            response = self._session().get(
+                url,
+                params=params,
+                timeout=self.timeout,
+                headers={"Accept": "application/xml, text/xml;q=0.9, */*;q=0.1"},
+            )
+            if response.status_code == 429 or response.status_code >= 500:
+                if attempt + 1 == retries:
+                    response.raise_for_status()
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    delay = float(retry_after) if retry_after else 2 ** attempt
+                except ValueError:
+                    delay = 2 ** attempt
+                time.sleep(min(delay, 15.0))
+                continue
+            response.raise_for_status()
+            return response.text
+        raise RuntimeError(f"{backend} request failed after retries")
+
+
+def pubmed_abstracts(
+    client: HttpClient,
+    ids: Sequence[str],
+    common: Dict[str, Any],
+    minimum_interval: float,
+) -> Dict[str, str]:
+    """Fetch PubMed abstracts before title/abstract screening."""
+
+    if not ids:
+        return {}
+    xml_text = client.get_text(
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+        {
+            **common,
+            "db": "pubmed",
+            "id": ",".join(ids),
+            "retmode": "xml",
+        },
+        backend="pubmed",
+        minimum_interval=minimum_interval,
+    )
+    root = ET.fromstring(xml_text)
+    result: Dict[str, str] = {}
+    for article in root.findall(".//PubmedArticle"):
+        pmid_node = article.find("./MedlineCitation/PMID")
+        if pmid_node is None or not (pmid_node.text or "").strip():
+            continue
+        parts: List[str] = []
+        for node in article.findall("./MedlineCitation/Article/Abstract/AbstractText"):
+            text = " ".join("".join(node.itertext()).split())
+            if not text:
+                continue
+            label = " ".join(str(node.attrib.get("Label", "")).split())
+            parts.append(f"{label}: {text}" if label else text)
+        if parts:
+            result[(pmid_node.text or "").strip()] = " ".join(parts)
+    return result
+
 
 def pubmed_page(
     client: HttpClient,
@@ -204,6 +280,14 @@ def pubmed_page(
         backend="pubmed",
         minimum_interval=minimum_interval,
     ).get("result", {})
+    abstract_fetch_error = ""
+    try:
+        abstracts = pubmed_abstracts(client, ids, common, minimum_interval)
+    except Exception as exc:
+        # Preserve title-level recall if EFetch is temporarily unavailable. The
+        # screening policy includes plausible records with missing abstracts.
+        abstracts = {}
+        abstract_fetch_error = str(exc)
     rows: List[Dict[str, Any]] = []
     for pmid in ids:
         item = summary.get(pmid, {})
@@ -212,7 +296,7 @@ def pubmed_page(
             for entry in item.get("articleids", [])
             if isinstance(entry, dict)
         }
-        rows.append(candidate(
+        row = candidate(
             title=item.get("title", ""),
             authors=[entry.get("name", "") for entry in item.get("authors", []) if isinstance(entry, dict)],
             published_date=item.get("epubdate") or item.get("pubdate", ""),
@@ -221,9 +305,13 @@ def pubmed_page(
             doi=identifiers.get("doi", ""),
             pmid=pmid,
             pmcid=identifiers.get("pmc", ""),
+            abstract=abstracts.get(pmid, ""),
             publication_type=", ".join(item.get("pubtype", [])),
             backend_id=f"pubmed:{pmid}",
-        ))
+        )
+        row["abstract_enrichment_status"] = "failed" if abstract_fetch_error else "completed"
+        row["abstract_enrichment_error"] = abstract_fetch_error or None
+        rows.append(row)
     exhausted = (page + 1) * page_size >= total or len(ids) < page_size
     return rows, total, exhausted
 
@@ -427,6 +515,9 @@ def query_backend(
                 "error": None,
                 "started_at": started,
                 "completed_at": utc_now(),
+                "abstract_enrichment_failures": sum(
+                    row.get("abstract_enrichment_status") == "failed" for row in page_rows
+                ),
             })
             if exhausted:
                 break
@@ -525,7 +616,158 @@ def deduplicate_candidates(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any
         item["candidate_id"] = "candidate_" + hashlib.sha256(str(identity).encode("utf-8")).hexdigest()[:16]
         item["matched_buckets"] = sorted({entry["bucket"] for entry in item.get("provenance", []) if entry.get("bucket")})
         item["discovered_by"] = sorted({entry["backend"] for entry in item.get("provenance", []) if entry.get("backend")})
+        item["screening_channel"] = (
+            "web" if WEB_BACKENDS & set(item["discovered_by"]) else "scholarly"
+        )
     return sorted(groups, key=lambda item: (min(item.get("matched_buckets", ["zzz"])), -(item.get("cited_by_count") or 0), item["title"].casefold()))
+
+
+def academic_rrf_score(row: Dict[str, Any], bucket: str) -> float:
+    """Fuse native scholarly ranks without treating citations as relevance."""
+
+    backend_weights = {"pubmed": 1.0, "europe_pmc": 1.0, "crossref": 0.8, "openalex": 0.9}
+    score = 0.0
+    for entry in row.get("provenance", []):
+        backend = str(entry.get("backend", ""))
+        if backend not in backend_weights or entry.get("bucket") != bucket:
+            continue
+        try:
+            rank = max(1, int(entry.get("rank") or 1000))
+        except (TypeError, ValueError):
+            rank = 1000
+        score += backend_weights[backend] / (60.0 + rank)
+    return score
+
+
+def cap_academic_candidates(
+    rows: Sequence[Dict[str, Any]],
+    plan: Dict[str, Any],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Apply auditable per-bucket and global caps to initial scholarly API results."""
+
+    policy = plan.get("retrieval_policy", {}).get("academic_candidate_limits", {})
+    ordinary_limit = int(policy.get("ordinary_bucket", 60))
+    template_limit = int(policy.get("template_method_bucket", 80))
+    global_limit = int(policy.get("global_unique", 600))
+    reserve_per_family = int(policy.get("reserve_per_query_family", 5))
+    by_id = {str(row["candidate_id"]): row for row in rows}
+    selected_ids: set[str] = set()
+    reserved_ids: set[str] = set()
+    bucket_selected_ids: Dict[str, set[str]] = {}
+    bucket_reserved_ids: Dict[str, set[str]] = {}
+    per_bucket: Dict[str, Dict[str, int]] = {}
+
+    for bucket_row in plan.get("buckets", []):
+        if bucket_row.get("status") == "not_applicable":
+            continue
+        bucket = str(bucket_row.get("bucket", ""))
+        eligible = [
+            row for row in rows
+            if any(
+                entry.get("backend") in BACKENDS and entry.get("bucket") == bucket
+                for entry in row.get("provenance", [])
+            )
+        ]
+        limit = template_limit if bucket in TEMPLATE_METHOD_BUCKETS else ordinary_limit
+        scores = {str(row["candidate_id"]): academic_rrf_score(row, bucket) for row in eligible}
+        families = sorted({
+            int(entry["query_family"])
+            for row in eligible
+            for entry in row.get("provenance", [])
+            if entry.get("backend") in BACKENDS
+            and entry.get("bucket") == bucket
+            and isinstance(entry.get("query_family"), int)
+        })
+        bucket_reserved: set[str] = set()
+        for family in families:
+            family_rows = [
+                row for row in eligible
+                if any(
+                    entry.get("backend") in BACKENDS
+                    and entry.get("bucket") == bucket
+                    and entry.get("query_family") == family
+                    for entry in row.get("provenance", [])
+                )
+            ]
+            family_rows.sort(key=lambda row: (-scores[str(row["candidate_id"])], str(row["candidate_id"])))
+            bucket_reserved.update(str(row["candidate_id"]) for row in family_rows[:reserve_per_family])
+        ranked = sorted(
+            eligible,
+            key=lambda row: (-scores[str(row["candidate_id"])], str(row["candidate_id"])),
+        )
+        bucket_selected = list(sorted(bucket_reserved))
+        for row in ranked:
+            candidate_id = str(row["candidate_id"])
+            if candidate_id not in bucket_selected:
+                bucket_selected.append(candidate_id)
+            if len(bucket_selected) >= limit:
+                break
+        bucket_selected = bucket_selected[:limit]
+        selected_ids.update(bucket_selected)
+        reserved_ids.update(set(bucket_selected) & bucket_reserved)
+        bucket_selected_ids[bucket] = set(bucket_selected)
+        bucket_reserved_ids[bucket] = set(bucket_selected) & bucket_reserved
+        for candidate_id in bucket_selected:
+            target = by_id[candidate_id]
+            target.setdefault("academic_relevance_scores", {})[bucket] = round(scores[candidate_id], 8)
+            target.setdefault("academic_cap_buckets", []).append(bucket)
+        per_bucket[bucket] = {
+            "before_cap": len(eligible),
+            "after_cap": len(bucket_selected),
+            "limit": limit,
+            "query_family_reserves": len(set(bucket_selected) & bucket_reserved),
+        }
+
+    protected_ids = {
+        str(row["candidate_id"])
+        for row in rows
+        if WEB_BACKENDS & set(row.get("discovered_by", []))
+        or CAP_EXEMPT_BACKENDS & set(row.get("discovered_by", []))
+        or not (set(row.get("discovered_by", [])) & set(BACKENDS))
+    }
+    academic_selected = selected_ids - protected_ids
+    if len(academic_selected) > global_limit:
+        global_scores = {
+            candidate_id: sum(by_id[candidate_id].get("academic_relevance_scores", {}).values())
+            for candidate_id in academic_selected
+        }
+        keep = set(sorted(
+            academic_selected,
+            key=lambda candidate_id: (
+                "structured_template_evidence" not in by_id[candidate_id].get("matched_buckets", []),
+                candidate_id not in reserved_ids,
+                -global_scores[candidate_id],
+                candidate_id,
+            ),
+        )[:global_limit])
+        selected_ids = (selected_ids - academic_selected) | keep
+        academic_selected = keep
+
+    for bucket, metrics in per_bucket.items():
+        final_bucket_ids = bucket_selected_ids.get(bucket, set()) & selected_ids
+        metrics["after_cap"] = len(final_bucket_ids)
+        metrics["query_family_reserves"] = len(
+            bucket_reserved_ids.get(bucket, set()) & final_bucket_ids
+        )
+
+    keep_ids = selected_ids | protected_ids
+    kept = [row for row in rows if str(row["candidate_id"]) in keep_ids]
+    academic_before = sum(bool(set(row.get("discovered_by", [])) & set(BACKENDS)) for row in rows)
+    report = {
+        "policy": {
+            "ordinary_bucket": ordinary_limit,
+            "template_method_bucket": template_limit,
+            "global_unique": global_limit,
+            "reserve_per_query_family": reserve_per_family,
+        },
+        "academic_candidates_before_cap": academic_before,
+        "academic_candidates_after_cap": len(academic_selected),
+        "candidates_preserved_outside_academic_cap": len(protected_ids),
+        "total_candidates_after_cap": len(kept),
+        "dropped_by_academic_cap": len(rows) - len(kept),
+        "per_bucket": per_bucket,
+    }
+    return kept, report
 
 
 AUTHORITY_SIGNALS = (
@@ -544,6 +786,9 @@ def annotate_screening_priority(rows: Sequence[Dict[str, Any]]) -> None:
         ).casefold()
         signals: List[str] = []
         score = min(30, 10 * len(row.get("discovered_by", [])))
+        if "structured_template_evidence" in row.get("matched_buckets", []):
+            score += 110
+            signals.append("highest_priority:existing_structured_template")
         if row.get("abstract"):
             score += 10
             signals.append("abstract_available")
@@ -562,7 +807,7 @@ def annotate_screening_priority(rows: Sequence[Dict[str, Any]]) -> None:
         if isinstance(cited, int) and cited > 0:
             score += min(10, 2 + len(str(cited)))
             signals.append("cited")
-        row["screening_priority"] = min(100, score)
+        row["screening_priority"] = min(200, score)
         row["screening_signals"] = signals
 
 
@@ -572,6 +817,7 @@ def screening_fingerprint(row: Dict[str, Any]) -> str:
         for key in (
             "title", "published_date", "year", "doi", "pmid", "pmcid", "url",
             "abstract", "publication_type", "matched_buckets", "discovered_by",
+            "screening_channel",
         )
     }
     return hashlib.sha256(
@@ -696,8 +942,9 @@ def write_screening_ledger(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
             }
     columns = [
         "candidate_id", "title", "year", "doi", "pmid", "pmcid", "url", "matched_buckets", "discovered_by",
-        "screening_priority", "abstract_available", "screening_fingerprint",
-        "source_type_screen", "authority_tier_screen", "current_status_screen", "decision", "exclusion_reason", "reviewer_notes",
+        "screening_channel", "screening_priority", "abstract_available", "screening_fingerprint",
+        "screening_run_fingerprint", "source_type_screen", "authority_tier_screen", "current_status_screen",
+        "decision", "reason_code", "screening_confidence", "exclusion_reason", "reviewer_notes",
     ]
     temporary = path.with_name(f".{path.name}.tmp")
     with temporary.open("w", encoding="utf-8", newline="") as handle:
@@ -710,6 +957,7 @@ def write_screening_ledger(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
                 **{key: row.get(key, "") for key in columns},
                 "matched_buckets": "|".join(row.get("matched_buckets", [])),
                 "discovered_by": "|".join(row.get("discovered_by", [])),
+                "screening_channel": row.get("screening_channel", "scholarly"),
                 "abstract_available": "yes" if row.get("abstract") else "no",
                 "screening_fingerprint": screening_fingerprint(row),
                 "decision": "pending",
@@ -723,7 +971,8 @@ def write_screening_ledger(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
             else:
                 for key in (
                     "source_type_screen", "authority_tier_screen", "current_status_screen",
-                    "decision", "exclusion_reason", "reviewer_notes",
+                    "screening_run_fingerprint", "decision", "reason_code", "screening_confidence",
+                    "exclusion_reason", "reviewer_notes",
                 ):
                     if prior.get(key, "") != "":
                         record[key] = prior[key]
@@ -734,9 +983,11 @@ def write_screening_ledger(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
 def build_summary(
     plan: Dict[str, Any],
     raw: Sequence[Dict[str, Any]],
+    deduplicated_before_cap: Sequence[Dict[str, Any]],
     deduplicated: Sequence[Dict[str, Any]],
     logs: Sequence[Dict[str, Any]],
     web_queries: Sequence[Dict[str, Any]],
+    academic_cap: Dict[str, Any],
 ) -> Dict[str, Any]:
     buckets: Dict[str, Any] = {}
     for bucket in plan.get("buckets", []):
@@ -787,9 +1038,14 @@ def build_summary(
         "research_only": True,
         "raw_candidates": len(raw),
         "unique_candidates": len(deduplicated),
-        "duplicates_collapsed": len(raw) - len(deduplicated),
+        "unique_candidates_before_academic_cap": len(deduplicated_before_cap),
+        "duplicates_collapsed": len(raw) - len(deduplicated_before_cap),
+        "academic_candidate_cap": academic_cap,
         "successful_query_pages": successful_calls,
         "failed_query_pages": failed_calls,
+        "pubmed_abstract_enrichment_failures": sum(
+            int(row.get("abstract_enrichment_failures", 0) or 0) for row in logs
+        ),
         "official_web_queries_pending": sum(not str(row.get("status", "")).startswith("completed") for row in web_queries),
         "official_web_queries_completed": sum(str(row.get("status", "")).startswith("completed") for row in web_queries),
         "all_bucket_discovery_targets_met": all(item["discovery_target_met"] for item in buckets.values()),
@@ -857,7 +1113,7 @@ def execute(
         cache_path = cache_dir / f"{cache_key}.json"
         if use_cache and not refresh_cache and cache_path.is_file():
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if cached.get("cache_version") == "1.1" and all(
+            if cached.get("cache_version") == "1.2" and all(
                 row.get("status") == "success" for row in cached.get("logs", [])
             ):
                 return {**job, "results": cached.get("results", []), "logs": cached.get("logs", []), "cache_hit": True}
@@ -867,7 +1123,7 @@ def execute(
         if use_cache and query_logs and all(row.get("status") == "success" for row in query_logs):
             cache_dir.mkdir(parents=True, exist_ok=True)
             write_json(cache_path, {
-                "cache_version": "1.1",
+                "cache_version": "1.2",
                 "backend": job["backend"],
                 "query": job["query"],
                 "page_size": page_size,
@@ -911,8 +1167,10 @@ def execute(
                 entry["shared_query_uses"] = len(uses)
                 logs.append(entry)
 
-    deduplicated = deduplicate_candidates(raw)
+    deduplicated_before_cap = deduplicate_candidates(raw)
+    deduplicated, academic_cap = cap_academic_candidates(deduplicated_before_cap, plan)
     annotate_screening_priority(deduplicated)
+    deduplicated.sort(key=lambda row: (-int(row.get("screening_priority", 0)), str(row["candidate_id"])))
     web_queries = official_web_queries(plan, max_queries_per_bucket)
     if selected:
         web_queries = [row for row in web_queries if row["bucket"] in selected]
@@ -938,7 +1196,9 @@ def execute(
             row["status"] = "completed_with_results" if outcome["returned_count"] else "completed_no_results"
     output_dir.mkdir(parents=True, exist_ok=True)
     write_jsonl(output_dir / "candidates.raw.jsonl", raw)
+    write_jsonl(output_dir / "candidates.deduplicated.pre-cap.jsonl", deduplicated_before_cap)
     write_jsonl(output_dir / "candidates.deduplicated.jsonl", deduplicated)
+    write_json(output_dir / "academic-cap-report.json", academic_cap)
     write_jsonl(output_dir / "query-log.jsonl", logs)
     write_jsonl(output_dir / "official-web-queries.jsonl", web_queries)
     write_screening_ledger(output_dir / "screening-ledger.csv", deduplicated)
@@ -950,12 +1210,18 @@ def execute(
             and (not selected or bucket["bucket"] in selected)
         ]},
         raw,
+        deduplicated_before_cap,
         deduplicated,
         logs,
         web_queries,
+        academic_cap,
     )
     summary["performance"] = {
         "elapsed_seconds": round(time.monotonic() - started, 3),
+        "selected_backends": list(backends),
+        "results_per_query": page_size,
+        "max_pages_per_query": max_pages,
+        "max_queries_per_bucket": max_queries_per_bucket,
         "query_uses": sum(len(job["uses"]) for job in completed_jobs),
         "unique_query_jobs": len(completed_jobs),
         "shared_query_uses_saved": sum(max(0, len(job["uses"]) - 1) for job in completed_jobs),
@@ -975,7 +1241,7 @@ def main() -> int:
     parser.add_argument("--buckets", nargs="*", default=[], help="Run only these bucket IDs; default is all buckets.")
     parser.add_argument("--page-size", type=int, default=None)
     parser.add_argument("--max-pages", type=int, default=None)
-    parser.add_argument("--max-queries-per-bucket", type=int, default=4)
+    parser.add_argument("--max-queries-per-bucket", type=int, default=None)
     parser.add_argument("--max-workers", type=int, default=6, help="Concurrent unique query jobs; per-backend rate limits remain enforced.")
     parser.add_argument("--cache-dir", type=Path, help="Persistent query cache; default is OUTPUT_DIR/.query-cache.")
     parser.add_argument("--no-cache", action="store_true", help="Disable reading and writing the query cache.")
@@ -990,12 +1256,21 @@ def main() -> int:
     policy = plan.get("retrieval_policy", {})
     page_size = args.page_size or int(policy.get("default_results_per_query", 25))
     max_pages = args.max_pages or int(policy.get("default_max_pages_per_query", 2))
+    max_queries_per_bucket = args.max_queries_per_bucket or int(policy.get("default_max_queries_per_bucket", 4))
+    strict_limited_search = plan.get("plan_version") in {"1.2", "2.2"}
     if not 1 <= page_size <= 1000:
         parser.error("--page-size must be between 1 and 1000")
     if not 1 <= max_pages <= 20:
         parser.error("--max-pages must be between 1 and 20")
-    if not 1 <= args.max_queries_per_bucket <= 16:
+    if not 1 <= max_queries_per_bucket <= 16:
         parser.error("--max-queries-per-bucket must be between 1 and 16")
+    if strict_limited_search:
+        if page_size > int(policy.get("default_results_per_query", 25)):
+            parser.error("this search plan caps --page-size at its retrieval-policy default")
+        if max_pages > int(policy.get("default_max_pages_per_query", 1)):
+            parser.error("this search plan caps --max-pages at its retrieval-policy default")
+        if max_queries_per_bucket > int(policy.get("default_max_queries_per_bucket", 4)):
+            parser.error("this search plan caps --max-queries-per-bucket at its retrieval-policy default")
     if not 1 <= args.max_workers <= 32:
         parser.error("--max-workers must be between 1 and 32")
     try:
@@ -1006,7 +1281,7 @@ def main() -> int:
             backends=selected_backends,
             page_size=page_size,
             max_pages=max_pages,
-            max_queries_per_bucket=args.max_queries_per_bucket,
+            max_queries_per_bucket=max_queries_per_bucket,
             email=args.email,
             selected_buckets=args.buckets,
             external_results=args.external_results,

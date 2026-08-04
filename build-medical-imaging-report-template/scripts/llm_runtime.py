@@ -168,9 +168,14 @@ class LLMRuntime:
             payload = user_prompt.split(marker, 1)[-1]
             payload = payload.split("\n\nOUTPUT_CONTRACT:", 1)[0]
             candidates = json.loads(payload)
-            return {"decisions": [{
+            fingerprint = ""
+            marker = "SCREENING_RUN_FINGERPRINT:\n"
+            if marker in user_prompt:
+                fingerprint = user_prompt.split(marker, 1)[1].splitlines()[0].strip()
+            return {"screening_run_fingerprint": fingerprint, "decisions": [{
                 "candidate_id": item["candidate_id"],
                 "decision": "include",
+                "reason_code": "plausibly_relevant",
                 "source_type_screen": "peer_reviewed_study",
                 "authority_tier_screen": "F",
                 "current_status_screen": "unknown",

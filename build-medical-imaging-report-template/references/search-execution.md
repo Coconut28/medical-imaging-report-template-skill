@@ -1,6 +1,6 @@
 # Search execution and audit contract
 
-The discovery stage builds a deliberately broad candidate pool. A candidate is not an eligible source and is never promoted to `clinical_core` merely because several databases return it.
+The discovery stage builds a deliberately broad candidate pool. Search and process `structured_template_evidence` first because an existing template is the most direct evidence for report shape. A candidate is not an eligible source and is never promoted to `clinical_core` merely because several databases return it.
 
 ## Search channels
 
@@ -30,20 +30,24 @@ python scripts/search_sources.py search-plan.json \
   --email researcher@example.org --max-workers 6
 ```
 
-The default runs three backends, up to four query families per bucket, 25 results per page, and two pages. Unique backend-query jobs run concurrently while the shared client enforces each backend's request interval. Identical queries reused by multiple buckets execute once and retain every bucket/query-family provenance link. Successful jobs are cached under `OUTPUT_DIR/.query-cache`; transient failures are not cached. A rerun reuses cached jobs and preserves terminal screening decisions only while their candidate screening fingerprints remain unchanged. New title/abstract metadata resets that candidate to `pending`. Use `--refresh-cache` for a deliberate currentness refresh, `--import-only` to merge official/citation results without scholarly API calls, and `--no-cache` only for diagnostics.
+The default uses three backends. Current plans enforce at most four query families per bucket and the top 25 results from one page for each selected backend-query. PubMed EFetch adds abstracts before screening. If EFetch alone fails after retry, retain the title-level candidates, audit the enrichment failure, and let the high-recall policy treat the missing abstract as uncertainty instead of silently dropping the records. Unique backend-query jobs run concurrently while the shared client enforces each backend's request interval. Identical queries reused by multiple buckets execute once and retain every bucket/query-family provenance link. Successful jobs are cached under `OUTPUT_DIR/.query-cache`; transient failures are not cached. Use `--refresh-cache` for a deliberate currentness refresh, `--import-only` to merge official/citation results without scholarly API calls, and `--no-cache` only for diagnostics.
 
-Use `--page-size`, `--max-pages`, or `--max-queries-per-bucket` to increase recall deliberately. Use `--buckets` for a targeted rerun. Add `--backends openalex` only when `OPENALEX_API_KEY` is available; normally list it together with the three defaults rather than replacing them.
+After unified deduplication, fuse native ranks with reciprocal-rank fusion. Reserve the top five candidates from each query family, cap ordinary buckets at 60 and `structured_template_evidence`/`ai_template_methods` at 80, and cap initial scholarly API candidates at 600 globally. Official-web, user-seed, institutional-library, and backward/forward-citation discoveries do not consume that scholarly quota. The cap controls which initial scholarly candidates enter screening; it never deletes the raw/pre-cap audit artifacts.
+
+`--page-size`, `--max-pages`, and `--max-queries-per-bucket` may lower these limits for a diagnostic or targeted run, but current plan versions reject higher values so the scholarly pool cannot expand silently. Use `--buckets` for a targeted rerun. Add `--backends openalex` only when `OPENALEX_API_KEY` is available; normally list it together with the three defaults rather than replacing them.
 
 The command writes:
 
 - `candidates.raw.jsonl`: every returned record with query/bucket/backend provenance;
+- `candidates.deduplicated.pre-cap.jsonl`: the complete deduplicated audit pool before scholarly limits;
 - `candidates.deduplicated.jsonl`: DOI/PMID/PMCID/title-year deduplicated candidates;
+- `academic-cap-report.json`: per-bucket/global limits, counts, and preserved non-scholarly candidates;
 - `query-log.jsonl`: query, backend, page, returned count, total hit count, timestamp, and error;
 - `official-web-queries.jsonl`: mandatory official-domain searches awaiting Agent/connector execution;
-- `screening-ledger.csv`: title/abstract/full-text screening scaffold with explicit exclusion reasons;
+- `screening-ledger.csv`: one-pass title/abstract decisions, channel, reason, confidence, and run fingerprint;
 - `search-summary.json`: per-bucket recall-floor status. It never asserts clinical eligibility.
 
-Each candidate also receives a non-exclusionary `screening_priority` and auditable signals so likely authority/template records are reviewed first. Priority never removes a candidate or closes a recall gate.
+Each retained candidate also receives a screening channel. A candidate found on an official domain is screened in a `web` batch; other candidates use `scholarly`. A record discovered in both channels keeps one candidate identity and uses the Web batch. Never mix the two channels inside one LLM request.
 
 ## Importing Agent or library results
 
@@ -96,7 +100,7 @@ The numeric floor is a search-quality guard, not a retention quota. Retain only 
 
 ## Screening and citation-chasing completion
 
-Resolve every deduplicated candidate in `screening-ledger.csv`. Final `decision` values are only `include` or `exclude`; do not leave `pending` or `uncertain`. An excluded candidate requires `exclusion_reason`. An included candidate requires canonical `source_type_screen`, `authority_tier_screen` A-G, and `current_status_screen` (`current`, `superseded`, or `unknown`).
+Resolve every capped candidate in `screening-ledger.csv` with one title/abstract pass. Final `decision` values are only `include` or `exclude`; do not leave `pending` or `uncertain`. `include` means retrieve the original source, not accept its claims. Exclude only a clear mismatch visible in the title/abstract; a missing or ambiguous abstract defaults to include when relevance remains plausible. An excluded candidate requires a structured `reason_code` plus `exclusion_reason`. An included candidate requires preliminary canonical `source_type_screen`, `authority_tier_screen` A-G, and `current_status_screen` (`current`, `superseded`, or `unknown`).
 
 For provider-backed batch screening, run:
 
@@ -108,7 +112,9 @@ python scripts/screen_candidates.py \
   --llm-config llm-config.yaml --batch-size 32 --max-workers 4
 ```
 
-The screening prompt is deliberately recall-preserving: unclear but plausible candidates are included for primary-page/full-text verification, while clear scope mismatches receive explicit exclusions. Inclusion is not retention and does not establish authority. The script processes only pending rows by default, stores completed batches in `.screening-cache`, writes `screening-performance.json`, and updates the ledger atomically.
+The screening prompt is deliberately recall-preserving and contains a concrete JSON output example. It evaluates each candidate independently, forbids inclusion quotas and batch-relative comparison, and uses only the supplied title/abstract as relevance evidence. Provider calls are stateless, use batches of 32 and four workers by default, and separate `web` from `scholarly`. The script validates exact candidate-ID coverage, reason-code enums, confidence, and included-source preliminary classification; malformed batches split recursively. It stores completed batches in `.screening-cache`, writes `screening-performance.json`, and updates the ledger atomically.
+
+Every terminal row stores `screening_run_fingerprint`, computed from the complete prompt, exact provider/model route, generation settings, and screening policy. A changed prompt, model, or policy automatically invalidates that row and sends it through the single screening pass again. Candidate title/abstract/channel changes remain covered by the candidate metadata fingerprint.
 
 For `agent_default`, export portable work batches:
 
@@ -117,12 +123,13 @@ python scripts/screen_candidates.py \
   --candidates discovery/candidates.deduplicated.jsonl \
   --search-plan search-plan.json \
   --screening-ledger discovery/screening-ledger.csv \
-  --prepare-only screening-batches.jsonl
+  --prepare-only screening-batches.jsonl \
+  --agent-model-id exact-host-model-id
 ```
 
-Apply the included system prompt and output contract with the host Agent, save one decision per candidate as JSONL, and import it with `--decisions-jsonl decisions.jsonl`. Do not collapse title/abstract screening, primary-page verification, and final source retention into one decision.
+Each manifest contains exactly one channel, at most 32 candidates, the fixed prompt/contract, the model-policy fingerprint, and a hard requirement for a fresh isolated context with no parent conversation history. Save each batch response as one JSONL object containing the echoed `screening_run_fingerprint` and its `decisions` array, then import it with `--decisions-jsonl decisions.jsonl --agent-model-id exact-host-model-id`. The importer rejects a missing or stale fingerprint instead of relabeling old decisions. This is the only include/exclude pass; included candidates proceed to original-source retrieval and later evidence extraction/source selection.
 
-Record one JSONL row for every included tier B-D or tier F seed in `citation-chasing-ledger.jsonl`:
+After original-source verification, complete `source-index.yaml`. Record one JSONL row for every retained tier B-D or tier F source in that index; title/abstract screening `include` alone never creates a citation seed:
 
 ```json
 {
@@ -153,11 +160,12 @@ python scripts/finalize_search.py \
   --candidates discovery/candidates.deduplicated.jsonl \
   --screening-ledger discovery/screening-ledger.csv \
   --official-queries discovery/official-web-queries.jsonl \
+  --source-index source-index.yaml \
   --citation-ledger citation-chasing-ledger.jsonl \
   --output search-completion.json
 ```
 
-`search-completion.json` hashes all six inputs. It is `complete` only when bucket targets, candidate screening, included-source classification, official queries, required citation chasing, and screening of citation discoveries all pass. Never edit it manually; regenerate it when any underlying artifact changes.
+`search-completion.json` hashes all seven inputs, including the retained source index. It is `complete` only when bucket targets, candidate screening, included-source classification, official queries, citation chasing for the retained tier B-D/F sources, and screening of citation discoveries all pass. Never edit it manually; regenerate it when any underlying artifact changes.
 
 ## Query broadening ladder
 

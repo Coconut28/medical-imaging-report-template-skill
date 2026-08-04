@@ -80,7 +80,7 @@ def apply_expansion(
             bucket["database_queries"][backend] = unique(current[:3] + proposed + additions + current[3:])[:16]
         bucket["llm_query_rationales"] = [item for item in expansion.get("queries", []) if isinstance(item, dict) and item.get("query")]
         bucket["exclusion_terms"] = unique(expansion.get("exclusion_terms", []))[:12]
-    plan["plan_version"] = "2.1"
+    plan["plan_version"] = "2.2"
     plan["llm_expansion"] = {
         "provider": provider,
         "model": model,

@@ -542,6 +542,9 @@ def main() -> int:
         if not completion_validation["valid"]:
             raise ValueError("invalid search completion: " + "; ".join(completion_validation["errors"]))
         completion = completion_validation["data"]
+        retained_source_index = completion_validation["artifact_paths"].get("source_index")
+        if not retained_source_index or sha256(args.source_index) != sha256(retained_source_index):
+            raise ValueError("source index does not match the retained sources used for citation chasing")
         candidates_path = completion_validation["artifact_paths"]["candidates"]
         screening_path = completion_validation["artifact_paths"]["screening_ledger"]
         search_candidates = read_jsonl([candidates_path])

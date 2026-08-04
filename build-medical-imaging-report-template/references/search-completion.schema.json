@@ -40,6 +40,7 @@
         "candidates",
         "screening_ledger",
         "official_queries",
+        "source_index",
         "citation_ledger"
       ],
       "properties": {
@@ -48,6 +49,7 @@
         "candidates": {"$ref": "#/$defs/artifact"},
         "screening_ledger": {"$ref": "#/$defs/artifact"},
         "official_queries": {"$ref": "#/$defs/artifact"},
+        "source_index": {"$ref": "#/$defs/artifact"},
         "citation_ledger": {"$ref": "#/$defs/artifact"}
       }
     },

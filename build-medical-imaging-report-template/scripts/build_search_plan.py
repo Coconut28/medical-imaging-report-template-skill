@@ -131,7 +131,7 @@ def attach_discovery_guards(bucket: Dict[str, Any], scenario: Dict[str, Any]) ->
         "minimum_scholarly_backends_attempted": 3,
         "target_unique_candidates": 50 if scholarly else 30,
         "minimum_unique_candidates_before_gap_or_saturation": 20 if scholarly else 12,
-        "maximum_unique_candidates": 250 if scholarly else 150,
+        "maximum_unique_candidates": 80 if scholarly else 60,
     }
 
 
@@ -255,6 +255,9 @@ def build_search_plan(request: Dict[str, Any]) -> Dict[str, Any]:
             }
         )
 
+    # Existing structured templates are the most direct evidence for report
+    # shape, so search them before broader standards and adjacent methods.
+    buckets.sort(key=lambda bucket: bucket["bucket"] != "structured_template_evidence")
     for priority, bucket in enumerate(buckets, start=1):
         bucket["priority"] = priority
         bucket["status"] = "pending"
@@ -262,7 +265,7 @@ def build_search_plan(request: Dict[str, Any]) -> Dict[str, Any]:
         attach_discovery_guards(bucket, scenario)
 
     return {
-        "plan_version": "1.1",
+        "plan_version": "1.2",
         "scenario_terms": terms,
         "evidence_cutoff_date": request["policies"].get("evidence_cutoff_date"),
         "selection_policy": {
@@ -279,7 +282,14 @@ def build_search_plan(request: Dict[str, Any]) -> Dict[str, Any]:
             "default_backends": ["pubmed", "europe_pmc", "crossref"],
             "optional_backends": ["openalex"],
             "default_results_per_query": 25,
-            "default_max_pages_per_query": 2,
+            "default_max_pages_per_query": 1,
+            "default_max_queries_per_bucket": 4,
+            "academic_candidate_limits": {
+                "ordinary_bucket": 60,
+                "template_method_bucket": 80,
+                "global_unique": 600,
+                "reserve_per_query_family": 5,
+            },
             "require_query_level_counts_and_errors": True,
             "require_official_domain_pass": True,
             "require_backward_and_forward_citation_chasing": True,

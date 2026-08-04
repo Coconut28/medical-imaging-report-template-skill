@@ -23,6 +23,12 @@ SOURCE_TYPES = set(
 )
 CITATION_REQUIRED_TIERS = {"B", "C", "D", "F"}
 CITATION_TERMINAL_STATUSES = {"completed", "documented_unavailable"}
+SCREENING_REASON_CODES = {
+    "directly_relevant", "plausibly_relevant", "insufficient_metadata_but_possible",
+    "wrong_modality", "wrong_anatomy", "wrong_population", "wrong_clinical_intent",
+    "wrong_protocol", "non_imaging_topic", "wrong_publication_role",
+    "non_reporting_ai_task", "explicit_plan_exclusion",
+}
 
 
 def utc_now() -> str:
@@ -78,6 +84,7 @@ def build_completion(
     candidates_path: Path,
     screening_path: Path,
     official_queries_path: Path,
+    source_index_path: Path,
     citation_ledger_path: Path,
     output_path: Path,
 ) -> Dict[str, Any]:
@@ -87,10 +94,12 @@ def build_completion(
     candidates = read_jsonl(candidates_path)
     screening = read_screening(screening_path)
     official_queries = read_jsonl(official_queries_path)
+    source_index = load_data(source_index_path)
     citation_rows = read_jsonl(citation_ledger_path)
 
     candidate_ids = [str(row.get("candidate_id", "")) for row in candidates]
     candidate_set = {value for value in candidate_ids if value}
+    candidate_by_id = {str(row.get("candidate_id", "")): row for row in candidates}
     if any(not value for value in candidate_ids):
         errors.append("every deduplicated candidate requires candidate_id")
     if repeated := duplicate_values(candidate_ids):
@@ -111,12 +120,31 @@ def build_completion(
     excluded: Set[str] = set()
     classified = True
     row_by_id = {str(row.get("candidate_id", "")): row for row in screening}
+    strict_screening_contract = search_plan.get("plan_version") in {"1.2", "2.2"}
+    screening_run_fingerprints: Set[str] = set()
     for candidate_id in sorted(candidate_set):
         row = row_by_id.get(candidate_id, {})
         decision = str(row.get("decision", "")).strip().lower()
         if decision not in FINAL_DECISIONS:
             errors.append(f"{candidate_id}: decision must be include or exclude, got {decision or '<blank>'}")
             continue
+        if strict_screening_contract:
+            run_fingerprint = str(row.get("screening_run_fingerprint", "")).strip()
+            if len(run_fingerprint) != 64 or any(character not in "0123456789abcdef" for character in run_fingerprint):
+                errors.append(f"{candidate_id}: missing or invalid screening_run_fingerprint")
+            else:
+                screening_run_fingerprints.add(run_fingerprint)
+            candidate_channel = str(candidate_by_id.get(candidate_id, {}).get("screening_channel", "scholarly"))
+            if str(row.get("screening_channel", "")).strip() != candidate_channel or candidate_channel not in {"web", "scholarly"}:
+                errors.append(f"{candidate_id}: screening channel does not match the capped candidate pool")
+            if str(row.get("reason_code", "")).strip() not in SCREENING_REASON_CODES:
+                errors.append(f"{candidate_id}: invalid screening reason_code")
+            try:
+                confidence = float(row.get("screening_confidence"))
+                if not 0.0 <= confidence <= 1.0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                errors.append(f"{candidate_id}: screening_confidence must be between 0 and 1")
         if decision == "exclude":
             excluded.add(candidate_id)
             if not str(row.get("exclusion_reason", "")).strip():
@@ -133,6 +161,9 @@ def build_completion(
                 "authority_tier_screen A-G, and current_status_screen"
             )
 
+    if strict_screening_contract and len(screening_run_fingerprints) > 1:
+        errors.append("screening ledger mixes prompt/model/policy fingerprints")
+
     official_complete = True
     for index, row in enumerate(official_queries, start=1):
         status = str(row.get("status", ""))
@@ -143,18 +174,44 @@ def build_completion(
                 f"{row.get('query', '<unknown>')} | {status or '<blank>'}"
             )
 
-    required_seeds = {
-        candidate_id
-        for candidate_id in included
-        if str(row_by_id[candidate_id].get("authority_tier_screen", "")).strip().upper()
-        in CITATION_REQUIRED_TIERS
-    }
+    sources = source_index.get("sources", [])
+    selections = source_index.get("source_selections", [])
+    if not isinstance(sources, list) or not sources:
+        errors.append("source index requires retained sources before citation chasing")
+        sources = []
+    if not isinstance(selections, list) or not selections:
+        errors.append("source index requires source_selections before citation chasing")
+        selections = []
+    source_by_id = {str(row.get("source_id", "")): row for row in sources if isinstance(row, dict)}
+    selection_source_ids = [str(row.get("source_id", "")) for row in selections if isinstance(row, dict)]
+    if repeated := duplicate_values(selection_source_ids):
+        errors.append("duplicate retained source selections: " + ", ".join(sorted(repeated)))
+    if set(selection_source_ids) != set(source_by_id):
+        errors.append("source index must map every retained source exactly once before citation chasing")
+    required_seeds: Set[str] = set()
+    for selection in selections:
+        if not isinstance(selection, dict):
+            errors.append("source selections must be objects")
+            continue
+        source_id = str(selection.get("source_id", ""))
+        candidate_id = str(selection.get("candidate_id", ""))
+        source = source_by_id.get(source_id)
+        if candidate_id not in included:
+            errors.append(f"{source_id or '<missing>'}: retained source candidate was not included by screening")
+            continue
+        if not str(selection.get("selection_reason", "")).strip():
+            errors.append(f"{source_id or '<missing>'}: retained source selection requires selection_reason")
+        if source and str(source.get("authority_tier", "")).strip().upper() in CITATION_REQUIRED_TIERS:
+            required_seeds.add(candidate_id)
     citation_ids = [str(row.get("seed_candidate_id", "")) for row in citation_rows]
     if repeated := duplicate_values(citation_ids):
         errors.append("duplicate citation-ledger seeds: " + ", ".join(sorted(repeated)))
     unknown_citation_seeds = sorted({value for value in citation_ids if value} - candidate_set)
     if unknown_citation_seeds:
         errors.append("citation ledger references unknown seeds: " + ", ".join(unknown_citation_seeds[:20]))
+    nonretained_citation_seeds = sorted({value for value in citation_ids if value} - required_seeds)
+    if nonretained_citation_seeds:
+        errors.append("citation ledger contains non-retained seeds: " + ", ".join(nonretained_citation_seeds[:20]))
     citation_by_seed = {str(row.get("seed_candidate_id", "")): row for row in citation_rows}
     completed_seeds: Set[str] = set()
     citation_discoveries: Set[str] = set()
@@ -214,8 +271,48 @@ def build_completion(
     bucket_gate = bool(search_summary.get("all_bucket_discovery_targets_met"))
     if not bucket_gate:
         errors.append("search-summary reports unmet bucket discovery targets")
-    if search_plan.get("plan_version") != "1.1":
-        errors.append("search plan must use plan_version 1.1")
+    if search_plan.get("plan_version") not in {"1.1", "1.2", "2.1", "2.2"}:
+        errors.append("search plan must use a supported base or LLM-expanded plan version")
+    if strict_screening_contract:
+        retrieval_policy = search_plan.get("retrieval_policy", {})
+        execution = search_summary.get("performance", {})
+        for metric, policy_key in (
+            ("results_per_query", "default_results_per_query"),
+            ("max_pages_per_query", "default_max_pages_per_query"),
+            ("max_queries_per_bucket", "default_max_queries_per_bucket"),
+        ):
+            try:
+                if int(execution.get(metric)) > int(retrieval_policy.get(policy_key)):
+                    errors.append(f"search-summary exceeds retrieval-policy {policy_key}")
+            except (TypeError, ValueError):
+                errors.append(f"search-summary is missing valid execution metric {metric}")
+        expected_cap_policy = search_plan.get("retrieval_policy", {}).get("academic_candidate_limits", {})
+        cap_report = search_summary.get("academic_candidate_cap", {})
+        if cap_report.get("policy") != expected_cap_policy:
+            errors.append("search-summary academic cap policy does not match search plan")
+        try:
+            if int(cap_report.get("academic_candidates_after_cap")) > int(expected_cap_policy.get("global_unique")):
+                errors.append("search-summary exceeds the global scholarly candidate cap")
+            if int(cap_report.get("total_candidates_after_cap")) != len(candidate_set):
+                errors.append("search-summary capped candidate total does not match candidate pool")
+        except (TypeError, ValueError):
+            errors.append("search-summary academic cap counts are invalid")
+        per_bucket_cap = cap_report.get("per_bucket", {})
+        for bucket in search_plan.get("buckets", []):
+            if bucket.get("status") == "not_applicable":
+                continue
+            bucket_id = str(bucket.get("bucket", ""))
+            row = per_bucket_cap.get(bucket_id, {})
+            expected_limit = (
+                int(expected_cap_policy.get("template_method_bucket", 80))
+                if bucket_id in {"structured_template_evidence", "ai_template_methods"}
+                else int(expected_cap_policy.get("ordinary_bucket", 60))
+            )
+            try:
+                if int(row.get("after_cap")) > expected_limit or int(row.get("limit")) != expected_limit:
+                    errors.append(f"{bucket_id}: academic candidate cap was not enforced")
+            except (TypeError, ValueError):
+                errors.append(f"{bucket_id}: academic candidate cap metrics are missing")
     plan_bucket_ids = {
         str(bucket.get("bucket", ""))
         for bucket in search_plan.get("buckets", [])
@@ -254,6 +351,7 @@ def build_completion(
             "candidates": artifact_record(candidates_path, output_parent),
             "screening_ledger": artifact_record(screening_path, output_parent),
             "official_queries": artifact_record(official_queries_path, output_parent),
+            "source_index": artifact_record(source_index_path, output_parent),
             "citation_ledger": artifact_record(citation_ledger_path, output_parent),
         },
         "metrics": {
@@ -302,7 +400,7 @@ def validate_completion_file(path: Path, *, require_complete: bool = True) -> Di
     if data.get("status") == "complete" and (data.get("errors") or not gates or not all(gates.values())):
         errors.append("complete status is inconsistent with failed gates or recorded errors")
     required_artifacts = {
-        "search_plan", "search_summary", "candidates", "screening_ledger", "official_queries", "citation_ledger"
+        "search_plan", "search_summary", "candidates", "screening_ledger", "official_queries", "source_index", "citation_ledger"
     }
     if not errors and required_artifacts <= set(artifact_paths):
         try:
@@ -312,6 +410,7 @@ def validate_completion_file(path: Path, *, require_complete: bool = True) -> Di
                 candidates_path=artifact_paths["candidates"],
                 screening_path=artifact_paths["screening_ledger"],
                 official_queries_path=artifact_paths["official_queries"],
+                source_index_path=artifact_paths["source_index"],
                 citation_ledger_path=artifact_paths["citation_ledger"],
                 output_path=path,
             )
@@ -333,6 +432,7 @@ def main() -> int:
     parser.add_argument("--candidates", type=Path, required=True)
     parser.add_argument("--screening-ledger", type=Path, required=True)
     parser.add_argument("--official-queries", type=Path, required=True)
+    parser.add_argument("--source-index", type=Path, required=True)
     parser.add_argument("--citation-ledger", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -343,6 +443,7 @@ def main() -> int:
             candidates_path=args.candidates,
             screening_path=args.screening_ledger,
             official_queries_path=args.official_queries,
+            source_index_path=args.source_index,
             citation_ledger_path=args.citation_ledger,
             output_path=args.output,
         )

@@ -137,20 +137,20 @@ python scripts/expand_search_plan.py request.yaml \
   --expansion-json work/search-planning-response.json --output search-plan.json
 ```
 
-The executor searches PubMed, Europe PMC, and Crossref by default, paginates results, records native hit counts and failures, and deduplicates candidates by DOI, PMID, PMCID, and normalized title/year. It executes unique backend-query jobs concurrently while preserving per-backend rate limits, caches only successful jobs under `.query-cache`, and reuses identical queries shared by multiple buckets. A rerun preserves completed rows in `screening-ledger.csv` when their screening fingerprints are unchanged and resets only candidates whose title/abstract screening metadata changed. Use `--refresh-cache` only when currentness requires a fresh database call, and use `--import-only` when importing official-web or citation results without touching scholarly APIs. OpenAlex is optional and requires `OPENALEX_API_KEY`; `NCBI_API_KEY` is optional. Use `SEARCH_CONTACT_EMAIL` instead of `--email` when preferred. Never save API keys in configuration or output files.
+The executor searches PubMed, Europe PMC, and Crossref by default and enforces at most four query families per bucket, the top 25 results, and one page per backend-query for current plans. It records native ranks/counts/failures and deduplicates candidates by DOI, PMID, PMCID, and normalized title/year. Before screening, PubMed EFetch enriches ESummary records with abstracts. Reciprocal-rank fusion preserves five candidates per query family, then caps ordinary buckets at 60, template/method buckets at 80, and initial scholarly API candidates at 600 globally. Official-web, user-seed, institutional-library, and citation-chasing discoveries remain outside the scholarly cap. Audit both the pre-cap and capped pools; never silently truncate a user seed. The executor runs unique backend-query jobs concurrently while preserving per-backend rate limits, caches only successful jobs under `.query-cache`, and reuses identical queries shared by multiple buckets. Use `--refresh-cache` only when currentness requires a fresh database call, and use `--import-only` when importing official-web or citation results without touching scholarly APIs. OpenAlex is optional and requires `OPENALEX_API_KEY`; `NCBI_API_KEY` is optional. Use `SEARCH_CONTACT_EMAIL` instead of `--email` when preferred. Never save API keys in configuration or output files.
 
 The executor also writes `official-web-queries.jsonl`. Its coverage matrix searches every preferred domain and every nonredundant query family at least once without creating a domain-by-query Cartesian product. The host Agent must execute those queries with its available web/search connectors because professional-society sites, regulator portals, guideline libraries, and subscription databases do not expose one portable public API. Verify each candidate on its primary issuing page. Export those results, citation-chasing results, or institutional-library results as the JSONL contract in `references/search-execution.md` and import them with `--external-results` so they enter the same deduplication and audit trail. Import one outcome for every official query with `--official-query-log`, including completed zero-result searches and failures; never fabricate a candidate to close the discovery gate.
 
 Batch independent official-web queries up to the connector's supported request limit and run nonoverlapping batches concurrently when available. Still record one auditable outcome per manifest row; batching must not collapse queries or hide zero-result searches.
 
-Two buckets explicitly answer “search for existing templates or similar work”:
+Search `structured_template_evidence` first and process its candidates before every other bucket. Two buckets explicitly answer “search for existing templates or similar work”:
 
 - `structured_template_evidence`: existing professional, consensus, Delphi, multicenter, or implementation templates;
 - `ai_template_methods`: direct AI/LLM schema or template induction, separately labeled from template population, restructuring, and image-to-report generation.
 
 Do not treat LLM-proposed authority names as facts. Verify candidates on official or primary pages, record title/abstract/full-text screening decisions, and enforce the plan's paper limits. Do not assess saturation until the per-bucket candidate floor, three-backend attempt, official-domain pass, and backward/forward citation chasing requirements have been met or their shortfalls have been explicitly documented.
 
-Before evidence extraction, resolve every row in `screening-ledger.csv` to `include` or `exclude`; an excluded row requires an exclusion reason, and an included row requires canonical source type, authority tier, and currency status. Do not screen a large pool one record at a time. For a configured provider, batch-screen pending candidates with conservative high-recall rules:
+Before evidence extraction, perform exactly one high-recall title/abstract screening pass and resolve every capped row in `screening-ledger.csv` to `include` or `exclude`. Here `include` means retrieve the original source; `exclude` is allowed only for a clear mismatch visible in the supplied title/abstract. Missing or ambiguous abstracts default to `include` when relevance remains plausible. An excluded row requires a structured reason code and explanation; an included row requires preliminary canonical source type, authority tier, and currency status. The provider-backed runner makes one stateless request per batch containing only the fixed prompt, screening context, one channel, and at most 32 candidates. It never mixes official Web candidates with scholarly candidates in one batch and runs up to four independent requests concurrently:
 
 ```bash
 python scripts/screen_candidates.py \
@@ -160,9 +160,9 @@ python scripts/screen_candidates.py \
   --llm-config llm-config.yaml --batch-size 32 --max-workers 4
 ```
 
-For `agent_default`, replace `--llm-config` with `--prepare-only work/screening-batches.jsonl`, apply the bundled `candidate_screening` contract to each batch with the host model, save decisions as JSONL, then import them with `--decisions-jsonl`. Uncertain but plausibly relevant records must be included for primary-page/full-text verification; batch screening is not evidence acceptance. Both paths preserve prior terminal decisions and cache completed batches.
+For `agent_default`, replace `--llm-config` with `--prepare-only work/screening-batches.jsonl --agent-model-id <exact-host-model-id>`. Give each manifest to a fresh isolated worker with no parent conversation history; its input is only the manifest's system prompt, search context, channel, candidates, run fingerprint, and output contract. Save each batch response as one JSONL object containing the echoed `screening_run_fingerprint` and `decisions`, then import it with `--decisions-jsonl ... --agent-model-id <same-id>`; a missing or stale fingerprint is rejected. The bundled prompt contains an explicit JSON output example. Do not send hundreds of candidates in one request or let a worker impose a batch quota. Both paths cache completed batches and store one run fingerprint over the prompt, exact model route, generation settings, and screening policy; a change to any of them automatically resets prior terminal decisions for rescreening.
 
-Record backward and forward citation attempts for every retained tier B-D seed and every retained tier F source in `citation-chasing-ledger.jsonl`. Re-import every citation discovery into the candidate pool and screen only the newly pending rows under the same ledger. Then create the hashed hard gate:
+Complete `source-index.yaml` after original-source verification. Record backward and forward citation attempts for every retained tier B-D source and every retained tier F source in that index; screening `include` alone never creates a citation seed. Re-import every citation discovery into the candidate pool and screen only the newly pending rows under the same ledger. Then create the hashed hard gate:
 
 ```bash
 python scripts/finalize_search.py \
@@ -171,6 +171,7 @@ python scripts/finalize_search.py \
   --candidates sources/<scenario>/search/discovery/candidates.deduplicated.jsonl \
   --screening-ledger sources/<scenario>/search/discovery/screening-ledger.csv \
   --official-queries sources/<scenario>/search/discovery/official-web-queries.jsonl \
+  --source-index sources/<scenario>/source-index.yaml \
   --citation-ledger sources/<scenario>/search/citation-chasing-ledger.jsonl \
   --output sources/<scenario>/search/search-completion.json
 ```
@@ -315,6 +316,8 @@ Use this layout:
 ├── environment-report.json
 ├── request.yaml
 ├── search/search-completion.json
+├── search/discovery/academic-cap-report.json
+├── search/discovery/candidates.deduplicated.pre-cap.jsonl
 ├── search/discovery/screening-performance.json
 ├── source-index.yaml
 ├── reconciliation-plan.json
