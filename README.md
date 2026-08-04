@@ -1,37 +1,70 @@
-# 国际权威胸部影像报告模板来源包
+# Medical Imaging Report Template Skill
 
-检索日期：2026-08-04
+An evidence-first, provider-neutral Agent Skill for building research-grade standardized structured medical imaging report template packages. It supports radiography, CT, MRI, ultrasound, PET, SPECT, and hybrid imaging scenarios.
 
-## 来源与筛选口径
+The Skill produces one canonical YAML template and derives JSON, bilingual Markdown, field dictionaries, evidence matrices, validation reports, and a clinician-facing HTML preview with field-level provenance.
 
-- 胸部 CT、胸部 X 光：采用 RSNA RadReport 官方结构化报告模板库。RadReport 是 RSNA 发布的报告模板库，模板详情通过官方 API 下载；每个模板保存为 `*.json` 原始元数据和 `*.html` 模板正文。
-- 全身 PET/CT：采用 RSNA RadReport 中直接匹配的 `PET-CT Oncologic` 模板，并补充 SNMMI/EANM 官方 FDG PET/CT 肿瘤成像指南 PDF，以及 Journal of Nuclear Medicine 的 oncologic FDG PET/CT reporting guidance PDF。
-- 未纳入胸部专科下的 MRI、超声、介入操作、HCC screening、Fleischner 指南等非目标模态或非报告模板条目。
+## Safety boundary
 
-## 文件夹
+This project is for research and expert review only. It is not a medical device, does not perform autonomous diagnosis, and must not be used for unreviewed clinical deployment. Every generated package keeps clinical expert review explicitly pending unless a qualified reviewer documents completion.
 
-- `胸部CT/`：13 个 RSNA RadReport 胸部 CT 相关模板，含普通胸部 CT、增强/非增强、PE、ILD、COVID、肺肿块、肺静脉等。
-- `胸部X光/`：16 个 RSNA RadReport 胸部 X 光相关模板，含 2 views、PICC、结核、COVID 及多语言胸片模板。
-- `全身PETCT/`：1 个 RSNA RadReport PET/CT 肿瘤模板，另有 2 份 SNMMI/EANM/JNM 报告相关权威 PDF。
-- `胎儿MRI/`：1 个 RSNA RadReport 胎儿脑 MRI 模板，另有 ISUOG 2023 胎儿 MRI 实践指南 PDF 和 ACR-SPR 胎儿 MRI Practice Parameter 官方预览 HTML。
+The repository does not redistribute source guidelines, proprietary templates, patient reports, or example evidence packs. Users are responsible for lawful access to source material and for complying with its licence terms.
 
-第二轮扩展检索已在每个模态下建立 `补充资料/`，收集不止报告模板本身、但能帮助构建模板的指南、共识、结构化报告建议、评分/分类系统、开放全文和官方入口。每个 `补充资料/补充资料索引.md` 标明了可直接用于模板构建的资料，以及命令行下载受限但仍值得人工复核的来源入口。
+## Install in Codex
 
-每个模态文件夹内的 `source-index.json` 记录模板 ID、标题、语言、TLAP endorsement 状态、官方 URL 和本地文件名。
+Ask Codex to install the Skill from this repository:
 
-## 根目录辅助文件
+```text
+Install the Skill from Coconut28/medical-imaging-report-template-skill at path build-medical-imaging-report-template.
+```
 
-- `RSNA_RadReport_license.pdf`：RadReport 模板许可证。
-- `RadReport_API_chest_search.json`：胸部关键词检索结果。
-- `RadReport_API_NM_search.json`：核医学专业检索结果，用于确认 PET/CT 直接匹配项。
-- `RadReport_API_fetal_search.json`：胎儿 MRI 关键词检索结果，用于确认 RSNA 直接匹配项。
-- `download_authoritative_templates.mjs`：本次下载脚本，保留用于复现。
+Or run the bundled Codex installer directly:
 
-## 主要官方入口
+```bash
+python3 ~/.codex/skills/.system/skill-installer/scripts/install-skill-from-github.py \
+  --repo Coconut28/medical-imaging-report-template-skill \
+  --path build-medical-imaging-report-template
+```
 
-- RSNA RadReport: https://www.radreport.org/
-- RSNA RadReport API documentation: https://www.radreport.org/developers
-- SNMMI/EANM FDG PET/CT tumour imaging guideline page: https://snmmi.org/Web/Clinical-Practice/Procedure-Standards/Standards/EANM%20SNMMI%20FDG-PET-CT-guidelines-for-tumour-imaging.aspx
-- Reporting Guidance for Oncologic 18F-FDG PET/CT Imaging: https://jnm.snmjournals.org/content/54/5/756
-- ISUOG updated fetal MRI practice guideline: https://www.isuog.org/resource/updated-isuog-practice-guidelines-performance-fetal-magnetic-resonance-imaging.html
-- ACR-SPR fetal MRI practice parameter: https://gravitas.acr.org/PPTS/GetDocumentView?docId=89
+The installer refuses to overwrite an existing Skill directory. Remove or rename an older installation only after preserving any local modifications.
+
+## Environment preflight
+
+The preflight is read-only and never installs software:
+
+```bash
+cd build-medical-imaging-report-template
+python3 scripts/preflight.py --output environment-report.json
+```
+
+It checks Python, package versions, PDF text extraction, active environments, and available Conda/Mamba/venv-style managers. When dependencies are missing, the Agent must show the proposed target environment and obtain explicit user authorization before installing anything.
+
+Core Python requirements are listed in `build-medical-imaging-report-template/requirements.txt`. PDF ingestion additionally requires `pdftotext` from Poppler.
+
+## Use
+
+After installation, start a new Codex turn with a concrete imaging scenario:
+
+```text
+Use $build-medical-imaging-report-template to build an evidence-traceable bilingual structured report template for adult low-dose CT lung cancer screening.
+```
+
+The workflow first resolves modality, anatomy, clinical intent, population, protocol, jurisdiction, language, and model-routing choices. It then plans and executes evidence discovery, extracts atomic Claims, reconciles them through a bounded plan, compiles the canonical template deterministically, validates it, and renders the final package.
+
+Release validation is schema-2.0-only. It rejects legacy source-only templates, compound free-text fields that hide enumerated anatomy or measurements, choices without value sets, quantities without units/measurement metadata, and atomic evidence that does not resolve to typed leaf fields.
+
+Candidate discovery can run directly across PubMed, Europe PMC, and Crossref, with optional keyed OpenAlex access. It paginates results, records query-level counts and failures, deduplicates DOI/PMID/PMCID/title matches, creates a screening ledger, and emits a separate official-site query manifest for the host Agent or an institutional search connector. Broad discovery does not weaken the authority hierarchy or the small final retention limits.
+
+## Validate
+
+The offline self-test generates only temporary synthetic fixtures; it does not require bundled examples or network access:
+
+```bash
+cd build-medical-imaging-report-template
+python3 scripts/self_test.py
+python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py .
+```
+
+## Licence
+
+Project-authored code and documentation are licensed under Apache-2.0. Medical standards, guidelines, terminology systems, templates, and other evidence retrieved by users remain subject to their original terms.
