@@ -43,15 +43,22 @@ def proposed_backend_queries(expansion: Dict[str, Any], backend: str) -> List[st
     return values
 
 
-def expand(request: Dict[str, Any], runtime: LLMRuntime) -> Dict[str, Any]:
-    plan = build_search_plan(request)
-    prompt = get_prompt("search_planning")
-    user_prompt = (
+def search_planning_user_prompt(request: Dict[str, Any], plan: Dict[str, Any], prompt: Dict[str, Any]) -> str:
+    return (
         "REQUEST_JSON:\n" + json.dumps(request, ensure_ascii=False, indent=2)
         + "\n\nMANDATORY_PLAN_JSON:\n" + json.dumps(plan, ensure_ascii=False, indent=2)
         + "\n\nOUTPUT_CONTRACT:\n" + prompt["output_contract"]
     )
-    result = runtime.call_json("search_planning", prompt["system"], user_prompt, data_class="public")
+
+
+def apply_expansion(
+    plan: Dict[str, Any],
+    result: Dict[str, Any],
+    *,
+    provider: str,
+    model: str,
+    prompt: Dict[str, Any],
+) -> Dict[str, Any]:
     bucket_by_id = {bucket["bucket"]: bucket for bucket in plan["buckets"]}
     rejected: List[Dict[str, Any]] = []
     for expansion in result.get("bucket_expansions", []):
@@ -73,11 +80,10 @@ def expand(request: Dict[str, Any], runtime: LLMRuntime) -> Dict[str, Any]:
             bucket["database_queries"][backend] = unique(current[:3] + proposed + additions + current[3:])[:16]
         bucket["llm_query_rationales"] = [item for item in expansion.get("queries", []) if isinstance(item, dict) and item.get("query")]
         bucket["exclusion_terms"] = unique(expansion.get("exclusion_terms", []))[:12]
-    route = runtime.route("search_planning")
     plan["plan_version"] = "2.1"
     plan["llm_expansion"] = {
-        "provider": route["provider_name"],
-        "model": route["model"],
+        "provider": provider,
+        "model": model,
         "prompt_pack_version": prompt["pack_version"],
         "prompt_version": prompt["version"],
         "scenario_synonyms": unique(result.get("scenario_synonyms", [])),
@@ -90,13 +96,65 @@ def expand(request: Dict[str, Any], runtime: LLMRuntime) -> Dict[str, Any]:
     return plan
 
 
+def expand(request: Dict[str, Any], runtime: LLMRuntime) -> Dict[str, Any]:
+    plan = build_search_plan(request)
+    prompt = get_prompt("search_planning")
+    result = runtime.call_json(
+        "search_planning",
+        prompt["system"],
+        search_planning_user_prompt(request, plan, prompt),
+        data_class="public",
+    )
+    if not isinstance(result, dict):
+        raise ValueError("search planning must return a JSON object")
+    route = runtime.route("search_planning")
+    return apply_expansion(
+        plan,
+        result,
+        provider=route["provider_name"],
+        model=route["model"],
+        prompt=prompt,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("request", type=Path)
-    parser.add_argument("--llm-config", type=Path, required=True)
+    route = parser.add_mutually_exclusive_group(required=True)
+    route.add_argument("--llm-config", type=Path)
+    route.add_argument("--prepare-only", type=Path, help="Write a portable agent-default search-planning task.")
+    route.add_argument("--expansion-json", type=Path, help="Apply a host-Agent search-planning response.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    result = expand(load_data(args.request), LLMRuntime(args.llm_config))
+    request = load_data(args.request)
+    if args.llm_config:
+        result = expand(request, LLMRuntime(args.llm_config))
+    else:
+        plan = build_search_plan(request)
+        prompt = get_prompt("search_planning")
+        if args.prepare_only:
+            write_json(args.prepare_only, {
+                "task": "search_planning",
+                "request": request,
+                "mandatory_plan": plan,
+                "system_prompt": prompt["system"],
+                "user_prompt": search_planning_user_prompt(request, plan, prompt),
+                "output_contract": prompt["output_contract"],
+            })
+            write_json(args.output, plan)
+            print(f"PASS: wrote agent-default task to {args.prepare_only} and base plan to {args.output}")
+            return 0
+        raw = load_data(args.expansion_json)
+        expansion = raw.get("result", raw) if isinstance(raw, dict) else raw
+        if not isinstance(expansion, dict):
+            parser.error("--expansion-json must contain a JSON/YAML object")
+        result = apply_expansion(
+            plan,
+            expansion,
+            provider="agent_default",
+            model="agent_default/unknown",
+            prompt=prompt,
+        )
     write_json(args.output, result)
     print(f"PASS: preserved {len(result['buckets'])} mandatory buckets and added LLM expansion")
     return 0

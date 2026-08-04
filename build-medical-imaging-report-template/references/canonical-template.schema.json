@@ -293,12 +293,38 @@
     "quality": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["source_bucket_coverage", "unresolved_conflicts", "validation_status", "clinical_review"],
+      "required": ["source_bucket_coverage", "search_completion", "unresolved_conflicts", "validation_status", "clinical_review"],
       "properties": {
         "source_bucket_coverage": {
           "type": "object",
           "minProperties": 1,
           "additionalProperties": {"enum": ["covered", "gap_documented", "not_applicable"]}
+        },
+        "search_completion": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {
+            "status": {"enum": ["complete", "incomplete", "not_applicable"]},
+            "reason": {"type": "string", "minLength": 1},
+            "completion_version": {"const": "1.0"},
+            "generated_at": {"type": "string", "format": "date-time"},
+            "completion_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "unique_candidates": {"type": "integer", "minimum": 0},
+            "screened_candidates": {"type": "integer", "minimum": 0},
+            "included_candidates": {"type": "integer", "minimum": 0},
+            "required_citation_seeds": {"type": "integer", "minimum": 0},
+            "citation_seeds_completed": {"type": "integer", "minimum": 0}
+          },
+          "allOf": [
+            {
+              "if": {"properties": {"status": {"const": "complete"}}},
+              "then": {
+                "required": ["completion_version", "generated_at", "completion_sha256", "unique_candidates", "screened_candidates", "included_candidates", "required_citation_seeds", "citation_seeds_completed"]
+              },
+              "else": {"required": ["reason"]}
+            }
+          ]
         },
         "unresolved_conflicts": {"type": "integer", "minimum": 0},
         "validation_status": {"enum": ["draft", "passed", "failed"]},

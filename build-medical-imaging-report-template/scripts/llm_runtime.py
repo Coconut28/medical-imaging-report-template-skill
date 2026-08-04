@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +88,7 @@ class LLMRuntime:
             raise FileNotFoundError(f"provider registry not found: {registry_value}")
         self.registry_path = registry_path
         self.registry = _load_yaml(registry_path)
+        self._log_lock = threading.Lock()
 
     def route(self, task: str) -> Dict[str, Any]:
         route = dict(self.config["default_route"])
@@ -143,8 +145,9 @@ class LLMRuntime:
         if not log_path.is_absolute():
             log_path = self.config_path.parent / log_path
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        with self._log_lock:
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def _mock(self, task: str, user_prompt: str) -> Any:
         fixture_dir = os.getenv("MED_TEMPLATE_MOCK_FIXTURES")
@@ -160,6 +163,21 @@ class LLMRuntime:
                 "exclusion_terms": ["image-only report generation"],
                 "unresolved_questions": [],
             }
+        if task == "candidate_screening":
+            marker = "CANDIDATES_JSON:\n"
+            payload = user_prompt.split(marker, 1)[-1]
+            payload = payload.split("\n\nOUTPUT_CONTRACT:", 1)[0]
+            candidates = json.loads(payload)
+            return {"decisions": [{
+                "candidate_id": item["candidate_id"],
+                "decision": "include",
+                "source_type_screen": "peer_reviewed_study",
+                "authority_tier_screen": "F",
+                "current_status_screen": "unknown",
+                "exclusion_reason": "",
+                "reviewer_notes": "deterministic mock inclusion for workflow testing",
+                "confidence": 0.5,
+            } for item in candidates]}
         if task == "observation_extraction":
             marker = "REPORT_TEXT:\n"
             report_text = user_prompt.split(marker, 1)[-1]

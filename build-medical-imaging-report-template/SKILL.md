@@ -85,6 +85,8 @@ Explicitly ask whether the user wants to select LLM providers/models. Record one
 
 Do not silently claim that a Python CLI inherited the host Agent model. `agent_default` means the host Agent performs the prompt step and saves contract-compatible JSON itself; provider-backed CLIs require `llm-config.yaml`. Record the host model identifier when exposed, otherwise record `agent_default/unknown` and note reduced reproducibility.
 
+For `agent_default`, use up to four isolated host workers/subagents when the host supports them, but only for independent read-only search batches or nonoverlapping source/chunk extraction. Give each worker the request, its assigned raw artifact/chunks, and the relevant bundled prompt contract; do not give it an intended answer. Each worker writes a distinct batch result. The primary Agent validates and combines those artifacts, owns the canonical ledgers, performs reconciliation/compilation, and falls back to serial execution when workers are unavailable. Correctness must not depend on a proprietary worker feature.
+
 The workflow uses an LLM for semantic query expansion, atomic evidence/observation extraction, coverage audit, verification, and concept normalization. Deterministic planning, privacy gates, graph statistics, compilation, validation, and rendering do not depend on one provider.
 
 Show supported providers, endpoints, current example models, and required environment-variable names:
@@ -108,7 +110,7 @@ python scripts/configure_llm.py set-task llm-config.yaml --task search_planning 
 python scripts/configure_llm.py set-task llm-config.yaml --task evidence_extraction --provider google_gemini --model gemini-3.6-flash
 ```
 
-Available task routes are `search_planning`, `evidence_extraction`, `evidence_coverage_audit`, `evidence_verification`, `evidence_reconciliation`, `observation_extraction`, `concept_normalization`, and `global_concept_normalization`. Provider/model/prompt versions and hashes are logged; prompt and response text are not logged by default. A remote provider may receive public sources and, by default, only de-identified clinical text. Identifiable clinical text is blocked unless policy is deliberately changed; prefer Ollama or vLLM for local PHI.
+Available task routes are `search_planning`, `candidate_screening`, `evidence_extraction`, `evidence_coverage_audit`, `evidence_verification`, `evidence_reconciliation`, `observation_extraction`, `concept_normalization`, and `global_concept_normalization`. Provider/model/prompt versions and hashes are logged; prompt and response text are not logged by default. A remote provider may receive public sources and, by default, only de-identified clinical text. Identifiable clinical text is blocked unless policy is deliberately changed; prefer Ollama or vLLM for local PHI.
 
 Read `assets/provider-registry.yaml`, `assets/llm-config.example.yaml`, and `assets/prompt-pack.yaml` when adding a provider or changing an extraction contract.
 
@@ -123,12 +125,23 @@ python scripts/build_search_plan.py request.yaml --output search-plan.base.json
 python scripts/expand_search_plan.py request.yaml --llm-config llm-config.yaml --output search-plan.json
 python scripts/search_sources.py search-plan.json \
   --output-dir sources/<scenario>/search/discovery \
-  --email researcher@example.org
+  --email researcher@example.org --max-workers 6
 ```
 
-The executor searches PubMed, Europe PMC, and Crossref by default, paginates results, records native hit counts and failures, and deduplicates candidates by DOI, PMID, PMCID, and normalized title/year. OpenAlex is optional and requires `OPENALEX_API_KEY`; `NCBI_API_KEY` is optional. Use `SEARCH_CONTACT_EMAIL` instead of `--email` when preferred. Never save API keys in configuration or output files.
+For `agent_default`, export the exact search-planning task and deterministic base plan, have the host Agent return only the contracted JSON, then apply it deterministically:
 
-The executor also writes `official-web-queries.jsonl`. The host Agent must execute those queries with its available web/search connectors because professional-society sites, regulator portals, guideline libraries, and subscription databases do not expose one portable public API. Verify each candidate on its primary issuing page. Export those results, citation-chasing results, or institutional-library results as the JSONL contract in `references/search-execution.md` and import them with `--external-results` so they enter the same deduplication and audit trail. Import one outcome for every official query with `--official-query-log`, including completed zero-result searches and failures; never fabricate a candidate to close the discovery gate.
+```bash
+python scripts/expand_search_plan.py request.yaml \
+  --prepare-only work/search-planning-task.json --output search-plan.base.json
+python scripts/expand_search_plan.py request.yaml \
+  --expansion-json work/search-planning-response.json --output search-plan.json
+```
+
+The executor searches PubMed, Europe PMC, and Crossref by default, paginates results, records native hit counts and failures, and deduplicates candidates by DOI, PMID, PMCID, and normalized title/year. It executes unique backend-query jobs concurrently while preserving per-backend rate limits, caches only successful jobs under `.query-cache`, and reuses identical queries shared by multiple buckets. A rerun preserves completed rows in `screening-ledger.csv` when their screening fingerprints are unchanged and resets only candidates whose title/abstract screening metadata changed. Use `--refresh-cache` only when currentness requires a fresh database call, and use `--import-only` when importing official-web or citation results without touching scholarly APIs. OpenAlex is optional and requires `OPENALEX_API_KEY`; `NCBI_API_KEY` is optional. Use `SEARCH_CONTACT_EMAIL` instead of `--email` when preferred. Never save API keys in configuration or output files.
+
+The executor also writes `official-web-queries.jsonl`. Its coverage matrix searches every preferred domain and every nonredundant query family at least once without creating a domain-by-query Cartesian product. The host Agent must execute those queries with its available web/search connectors because professional-society sites, regulator portals, guideline libraries, and subscription databases do not expose one portable public API. Verify each candidate on its primary issuing page. Export those results, citation-chasing results, or institutional-library results as the JSONL contract in `references/search-execution.md` and import them with `--external-results` so they enter the same deduplication and audit trail. Import one outcome for every official query with `--official-query-log`, including completed zero-result searches and failures; never fabricate a candidate to close the discovery gate.
+
+Batch independent official-web queries up to the connector's supported request limit and run nonoverlapping batches concurrently when available. Still record one auditable outcome per manifest row; batching must not collapse queries or hide zero-result searches.
 
 Two buckets explicitly answer “search for existing templates or similar work”:
 
@@ -136,6 +149,33 @@ Two buckets explicitly answer “search for existing templates or similar work�
 - `ai_template_methods`: direct AI/LLM schema or template induction, separately labeled from template population, restructuring, and image-to-report generation.
 
 Do not treat LLM-proposed authority names as facts. Verify candidates on official or primary pages, record title/abstract/full-text screening decisions, and enforce the plan's paper limits. Do not assess saturation until the per-bucket candidate floor, three-backend attempt, official-domain pass, and backward/forward citation chasing requirements have been met or their shortfalls have been explicitly documented.
+
+Before evidence extraction, resolve every row in `screening-ledger.csv` to `include` or `exclude`; an excluded row requires an exclusion reason, and an included row requires canonical source type, authority tier, and currency status. Do not screen a large pool one record at a time. For a configured provider, batch-screen pending candidates with conservative high-recall rules:
+
+```bash
+python scripts/screen_candidates.py \
+  --candidates sources/<scenario>/search/discovery/candidates.deduplicated.jsonl \
+  --search-plan search-plan.json \
+  --screening-ledger sources/<scenario>/search/discovery/screening-ledger.csv \
+  --llm-config llm-config.yaml --batch-size 32 --max-workers 4
+```
+
+For `agent_default`, replace `--llm-config` with `--prepare-only work/screening-batches.jsonl`, apply the bundled `candidate_screening` contract to each batch with the host model, save decisions as JSONL, then import them with `--decisions-jsonl`. Uncertain but plausibly relevant records must be included for primary-page/full-text verification; batch screening is not evidence acceptance. Both paths preserve prior terminal decisions and cache completed batches.
+
+Record backward and forward citation attempts for every retained tier B-D seed and every retained tier F source in `citation-chasing-ledger.jsonl`. Re-import every citation discovery into the candidate pool and screen only the newly pending rows under the same ledger. Then create the hashed hard gate:
+
+```bash
+python scripts/finalize_search.py \
+  --search-plan search-plan.json \
+  --search-summary sources/<scenario>/search/discovery/search-summary.json \
+  --candidates sources/<scenario>/search/discovery/candidates.deduplicated.jsonl \
+  --screening-ledger sources/<scenario>/search/discovery/screening-ledger.csv \
+  --official-queries sources/<scenario>/search/discovery/official-web-queries.jsonl \
+  --citation-ledger sources/<scenario>/search/citation-chasing-ledger.jsonl \
+  --output sources/<scenario>/search/search-completion.json
+```
+
+Do not continue to compilation unless this command exits zero with `status: complete`. Never hand-author or edit `search-completion.json`; it binds the underlying artifacts by SHA-256.
 
 Record title, issuing organization, publication date, version, jurisdiction, URL or DOI, access date, current/superseded status, source type, authority tier, language, and license status. Verify that a source has not been superseded.
 
@@ -148,6 +188,8 @@ sources/<scenario>/
 ├── derived/        # page-located paraphrased evidence cards
 └── search/         # query log, raw/deduplicated candidates, screening ledger, and download failures
 ```
+
+Use only this canonical source index for both compilation and source-pack audit. Keep artifacts in top-level `source_artifacts`; never add `local_artifacts` to a source. Map every retained source to one screened-in candidate under top-level `source_selections`.
 
 Download accessible originals. If an original cannot be downloaded, save a Markdown evidence card containing the exact query, bibliographic metadata, accessible abstract/full-text facts, URL, access date, download failure, and limitations. Never label an HTML error response as a PDF. Record SHA-256 hashes for saved originals.
 
@@ -176,10 +218,10 @@ python scripts/prepare_document.py sources/scenario/primary/source.pdf \
   --source-id source_id --artifact-id artifact_id --output work/source.chunks.jsonl
 python scripts/extract_evidence.py work/source.chunks.jsonl --request request.yaml \
   --llm-config llm-config.yaml --coverage-audit --verify \
-  --output work/source.claims.jsonl
+  --max-workers 4 --output work/source.claims.jsonl
 ```
 
-The extractor sees one located chunk plus the scenario, two boundary-focused few-shot examples, and a JSON contract. It cannot use outside knowledge, must emit one claim per independently verifiable requirement, and marks every claim `explicit` or `inferred`. A second coverage pass inventories headings, rows, checkbox groups, units, laterality, qualifiers, conditions, footnotes, and exclusions; it writes a `*.coverage.jsonl` ledger and proposes only uncovered claims. The verifier then sees the original chunk again and can accept, revise, split, or reject. These atomic claims are inputs to reconciliation, not automatic clinical truth.
+The extractor sees one located chunk plus the scenario, two boundary-focused few-shot examples, and a JSON contract. It cannot use outside knowledge, must emit one claim per independently verifiable requirement, and marks every claim `explicit` or `inferred`. A second coverage pass inventories headings, rows, checkbox groups, units, laterality, qualifiers, conditions, footnotes, and exclusions; it writes a `*.coverage.jsonl` ledger and proposes only uncovered claims. The verifier then sees the original chunk again and can accept, revise, split, or reject. Each chunk retains this extraction -> coverage -> verification order, while independent chunks run concurrently. Successful chunk results are content-, prompt-, route-, and configuration-addressed under `.evidence-cache`; reruns resume completed chunks and write `*.performance.json`. Use `--refresh-cache` after changing source interpretation deliberately. These atomic claims are inputs to reconciliation, not automatic clinical truth.
 
 ### 5. Induce candidates from a local report corpus when available
 
@@ -204,6 +246,7 @@ Read `references/compiler-contract.md`, apply the precedence and conflict rules 
 python scripts/compile_evidence_template.py \
   --request request.yaml \
   --source-index sources/scenario/source-index.yaml \
+  --search-completion sources/scenario/search/search-completion.json \
   --claims work/source.claims.jsonl \
   --llm-config llm-config.yaml \
   --plan-out reconciliation-plan.json \
@@ -212,7 +255,7 @@ python scripts/compile_evidence_template.py \
 
 For `agent_default`, apply the `evidence_reconciliation` prompt contract in `assets/prompt-pack.yaml`, save `reconciliation-plan.json`, and rerun the compiler with `--plan reconciliation-plan.json`. The compiler must account for every input Claim as compiled, conflict-related, or explicitly dropped. It constructs the field tree, provenance links, activation rules, conflicts, evidence ledger, and quality counts in code and validates the final template against `references/canonical-template.schema.json`.
 
-Compilation is incomplete if `source_artifacts`, atomic Claim semantics, `reconciliation-plan.json`, or `compilation-report.json` are absent. Do not replace a failed compiler run with model-authored YAML. The release validator rejects schema 1.0, untyped containers, choices without value sets, quantities without measurement metadata/units, compound free-text leaves, atomic Claims mapped only to grouping parents, and multiple atomic candidate identities merged into one leaf.
+Compilation is incomplete if a verified `search-completion.json`, canonical `source_artifacts`, `source_selections`, atomic Claim semantics, `reconciliation-plan.json`, or `compilation-report.json` is absent. The compiler rejects incomplete or hash-mismatched search evidence and sources that do not map to screened-in candidates. Do not replace a failed compiler run with model-authored YAML. The release validator rejects schema 1.0, untyped containers, choices without value sets, quantities without measurement metadata/units, compound free-text leaves, atomic Claims mapped only to grouping parents, and multiple atomic candidate identities merged into one leaf.
 
 Use these required usage classes:
 
@@ -230,6 +273,9 @@ Run:
 python scripts/validate_template.py template.yaml --report validation-report.json
 python scripts/render_template.py template.yaml --output-dir rendered
 python scripts/audit_source_pack.py sources/<scenario>/source-index.yaml
+python scripts/validate_template.py template.yaml --release \
+  --search-completion sources/<scenario>/search/search-completion.json \
+  --report release-validation-report.json
 python scripts/self_test.py
 ```
 
@@ -250,6 +296,7 @@ For schema 2.0 it also renders nested depth, parent ID, anatomy path, laterality
 Read `references/validation-rubric.md`. Do not call the package complete unless:
 
 - schema and semantic validation pass;
+- hashed search completion is `complete`, every candidate has a final screening decision, official queries are complete, and every required seed has backward/forward citation chasing;
 - schema version is exactly 2.0 and both saved source artifacts and atomic evidence Claims are non-empty;
 - `atomic_leaf_coverage` is 1.0 and `compound_leaf_fields` is 0;
 - all clinical-core source references resolve;
@@ -267,6 +314,9 @@ Use this layout:
 <scenario>-template/
 ├── environment-report.json
 ├── request.yaml
+├── search/search-completion.json
+├── search/discovery/screening-performance.json
+├── source-index.yaml
 ├── reconciliation-plan.json
 ├── compilation-report.json
 ├── template.yaml
@@ -278,7 +328,7 @@ Use this layout:
 │   ├── field-dictionary.csv
 │   ├── evidence-matrix.csv
 │   └── doctor-report-template.html
-└── source-files/ plus source-index and evidence cards
+└── work/*.performance.json plus source files, source index, and evidence cards
 ```
 
 ## Portability

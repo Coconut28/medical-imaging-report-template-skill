@@ -7,6 +7,9 @@ The validator must fail on:
 - JSON Schema violations;
 - any canonical version other than schema 2.0;
 - empty or missing saved source artifacts or atomic evidence Claims;
+- incomplete or unverifiable search completion at release time;
+- pending candidate screening, unfinished official queries, missing backward/forward citation chasing, or citation discoveries absent from the candidate/screening ledgers;
+- a retained source that is not mapped to a screened-in matching candidate;
 - duplicate section, field, source, or conflict IDs;
 - unresolved source references;
 - missing requested-language labels;
@@ -31,7 +34,7 @@ The validator must fail on:
 - a purported atomic Claim that still enumerates multiple independently recordable items;
 - a target leaf that discards a multi-level candidate anatomy/semantic path.
 
-The validation report must expose `leaf_fields`, `open_text_leaf_fields`, `compound_leaf_fields`, `atomic_leaf_claims`, and `atomic_leaf_coverage`. A non-empty template with zero atomic leaf Claims reports coverage `0.0`, not vacuous full coverage. Release requires `compound_leaf_fields: 0` and `atomic_leaf_coverage: 1.0`.
+The validation report must expose `leaf_fields`, `open_text_leaf_fields`, `compound_leaf_fields`, `atomic_leaf_claims`, `atomic_leaf_coverage`, and `search_completion_status`. A non-empty template with zero atomic leaf Claims reports coverage `0.0`, not vacuous full coverage. Release requires `compound_leaf_fields: 0`, `atomic_leaf_coverage: 1.0`, `quality.search_completion.status: complete`, and a supplied `search-completion.json` whose SHA-256 matches the template and whose underlying artifacts still validate. Run `validate_template.py template.yaml --release --search-completion search-completion.json`.
 
 Warnings should cover unknown license status, unknown source currency, unverified terminology mapping, or incomplete language definitions.
 

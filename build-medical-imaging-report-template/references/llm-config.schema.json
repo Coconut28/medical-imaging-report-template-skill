@@ -25,6 +25,7 @@
       "additionalProperties": {"$ref": "#/$defs/route"},
       "properties": {
         "search_planning": {"$ref": "#/$defs/route"},
+        "candidate_screening": {"$ref": "#/$defs/route"},
         "evidence_extraction": {"$ref": "#/$defs/route"},
         "evidence_coverage_audit": {"$ref": "#/$defs/route"},
         "evidence_verification": {"$ref": "#/$defs/route"},

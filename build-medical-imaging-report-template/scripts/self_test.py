@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import csv
 import hashlib
 import json
 import subprocess
@@ -16,12 +17,14 @@ from unittest import mock
 
 import yaml
 
-from _common import SKILL_ROOT, load_data
+from _common import SKILL_ROOT, load_data, write_json
+from audit_source_pack import audit as audit_source_pack
 from build_search_plan import build_search_plan
 from compile_evidence_template import compile_template
 from configure_llm import make_config
 from expand_search_plan import expand as expand_search_plan
 from extract_evidence import audit_chunk_coverage, verify_chunk
+from finalize_search import build_completion, read_screening, sha256 as file_sha256, validate_completion_file
 from induce_corpus_graph import canonical_signature, conditional_edges, normalize_observations
 from interview import answer as answer_interview
 from interview import confirm as confirm_interview
@@ -312,6 +315,10 @@ def make_fixture(base_dir: Path) -> tuple[dict, dict]:
         "conflicts": [],
         "quality": {
             "source_bucket_coverage": {"synthetic_self_test": "covered"},
+            "search_completion": {
+                "status": "not_applicable",
+                "reason": "Synthetic canonical-schema fixture before evidence compilation.",
+            },
             "unresolved_conflicts": 0,
             "validation_status": "draft",
             "clinical_review": {"required": True, "status": "pending"},
@@ -319,6 +326,113 @@ def make_fixture(base_dir: Path) -> tuple[dict, dict]:
         },
     }
     return request, template
+
+
+def make_search_gate_fixture(base_dir: Path, search_plan: dict, template: dict) -> tuple[Path, dict, list, list]:
+    search_dir = base_dir / "completed-search"
+    search_dir.mkdir(parents=True, exist_ok=True)
+    source = template["sources"][0]
+    row = search_candidate(
+        title=source["title"],
+        published_date=source["publication_date"],
+        url=source["url"],
+        backend_id="pubmed:synthetic-standard",
+    )
+    row["provenance"] = [{
+        "backend": "pubmed",
+        "bucket": "modality_or_procedure_standard",
+        "query": "synthetic standard",
+        "query_family": 1,
+        "rank": 1,
+    }]
+    candidates = deduplicate_candidates([row])
+    candidate_id = candidates[0]["candidate_id"]
+
+    plan_path = search_dir / "search-plan.json"
+    summary_path = search_dir / "search-summary.json"
+    candidates_path = search_dir / "candidates.deduplicated.jsonl"
+    screening_path = search_dir / "screening-ledger.csv"
+    official_path = search_dir / "official-web-queries.jsonl"
+    citation_path = search_dir / "citation-chasing-ledger.jsonl"
+    completion_path = search_dir / "search-completion.json"
+    write_json(plan_path, search_plan)
+    official_rows = [
+        {
+            "bucket": bucket["bucket"],
+            "query": f"site:example.org synthetic standard {bucket['bucket']}",
+            "status": "completed_no_results",
+        }
+        for bucket in search_plan["buckets"]
+        if bucket.get("status") != "not_applicable"
+    ]
+    write_json(summary_path, {
+        "all_bucket_discovery_targets_met": True,
+        "unique_candidates": 1,
+        "official_web_queries_pending": 0,
+        "official_web_queries_completed": len(official_rows),
+        "buckets": {
+            bucket["bucket"]: {"discovery_target_met": True}
+            for bucket in search_plan["buckets"]
+            if bucket.get("status") != "not_applicable"
+        },
+    })
+    candidates_path.write_text(json.dumps(candidates[0], ensure_ascii=False) + "\n", encoding="utf-8")
+    columns = [
+        "candidate_id", "title", "year", "doi", "pmid", "pmcid", "url", "matched_buckets", "discovered_by",
+        "source_type_screen", "authority_tier_screen", "current_status_screen", "decision", "exclusion_reason", "reviewer_notes",
+    ]
+    with screening_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        writer.writerow({
+            "candidate_id": candidate_id,
+            "title": source["title"],
+            "year": "2026",
+            "url": source["url"],
+            "matched_buckets": "modality_or_procedure_standard",
+            "discovered_by": "pubmed",
+            "source_type_screen": source["source_type"],
+            "authority_tier_screen": source["authority_tier"],
+            "current_status_screen": source["status"],
+            "decision": "include",
+            "exclusion_reason": "",
+            "reviewer_notes": "Synthetic retained seed.",
+        })
+    official_path.write_text(
+        "".join(json.dumps(item) + "\n" for item in official_rows),
+        encoding="utf-8",
+    )
+    citation_path.write_text(json.dumps({
+        "seed_candidate_id": candidate_id,
+        "backward_status": "completed",
+        "forward_status": "completed",
+        "backward_method": "synthetic_reference_index",
+        "forward_method": "synthetic_citation_index",
+        "backward_query": "references for synthetic standard",
+        "forward_query": "citing works for synthetic standard",
+        "backward_returned_count": 0,
+        "forward_returned_count": 0,
+        "backward_candidate_ids": [],
+        "forward_candidate_ids": [],
+        "completed_at": "2026-01-01T00:00:00+00:00",
+        "notes": "Synthetic citation-chain completion.",
+    }) + "\n", encoding="utf-8")
+    completion = build_completion(
+        search_plan_path=plan_path,
+        search_summary_path=summary_path,
+        candidates_path=candidates_path,
+        screening_path=screening_path,
+        official_queries_path=official_path,
+        citation_ledger_path=citation_path,
+        output_path=completion_path,
+    )
+    write_json(completion_path, completion)
+    selections = [{
+        "source_id": source["source_id"],
+        "candidate_id": candidate_id,
+        "selection_reason": "Synthetic current tier-B standard retained after screening.",
+    }]
+    return completion_path, completion, candidates, selections
 
 
 def raw_claim(local_claim_id: str, candidate_field: str) -> dict:
@@ -385,6 +499,76 @@ def main() -> int:
             require(len(bucket["queries"]) >= 3, f"{bucket['bucket']} has too few deterministic query families")
             require(set(search_plan["retrieval_policy"]["default_backends"]) <= set(bucket["database_queries"]), f"{bucket['bucket']} lost database-specific queries")
             require(bucket["discovery_targets"]["minimum_unique_candidates_before_gap_or_saturation"] >= 12, f"{bucket['bucket']} has no recall floor")
+        official_matrix = search_sources_module.official_web_queries(search_plan, 4)
+        for bucket in search_plan["buckets"]:
+            bucket_rows = [row for row in official_matrix if row["bucket"] == bucket["bucket"]]
+            require(
+                set(bucket.get("preferred_domains", [])) <= {row.get("domain") for row in bucket_rows},
+                f"{bucket['bucket']} official matrix omitted a preferred domain",
+            )
+            require(
+                set(range(1, min(4, len(bucket["queries"])) + 1)) <= {row.get("query_family") for row in bucket_rows},
+                f"{bucket['bucket']} official matrix omitted a query family",
+            )
+        completion_path, search_completion, search_candidates, source_selections = make_search_gate_fixture(output_dir, search_plan, template)
+        completion_validation = validate_completion_file(completion_path)
+        require(completion_validation["valid"], "valid search-completion fixture was rejected: " + str(completion_validation["errors"]))
+        require(search_completion["status"] == "complete", "search-completion fixture did not close every gate")
+        completion_artifacts = completion_validation["artifact_paths"]
+        cli_completion_path = completion_path.with_name("cli-search-completion.json")
+        finalizer_run = subprocess.run([
+            sys.executable,
+            str(SKILL_ROOT / "scripts" / "finalize_search.py"),
+            "--search-plan", str(completion_artifacts["search_plan"]),
+            "--search-summary", str(completion_artifacts["search_summary"]),
+            "--candidates", str(completion_artifacts["candidates"]),
+            "--screening-ledger", str(completion_artifacts["screening_ledger"]),
+            "--official-queries", str(completion_artifacts["official_queries"]),
+            "--citation-ledger", str(completion_artifacts["citation_ledger"]),
+            "--output", str(cli_completion_path),
+        ], check=False, capture_output=True, text=True)
+        require(finalizer_run.returncode == 0, "search finalizer CLI failed: " + finalizer_run.stderr)
+        require(validate_completion_file(cli_completion_path)["valid"], "search finalizer CLI wrote an invalid completion artifact")
+        forged_completion = copy.deepcopy(search_completion)
+        forged_completion["metrics"]["screened_candidates"] += 1
+        forged_completion_path = completion_path.with_name("forged-search-completion.json")
+        write_json(forged_completion_path, forged_completion)
+        require(
+            not validate_completion_file(forged_completion_path)["valid"],
+            "hand-authored complete metrics bypassed deterministic search-gate recomputation",
+        )
+        pending_screening_path = output_dir / "pending-screening.csv"
+        with completion_artifacts["screening_ledger"].open(encoding="utf-8", newline="") as handle:
+            screening_rows = list(csv.DictReader(handle))
+        screening_rows[0]["decision"] = "pending"
+        with pending_screening_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(screening_rows[0]))
+            writer.writeheader()
+            writer.writerows(screening_rows)
+        pending_completion = build_completion(
+            search_plan_path=completion_artifacts["search_plan"],
+            search_summary_path=completion_artifacts["search_summary"],
+            candidates_path=completion_artifacts["candidates"],
+            screening_path=pending_screening_path,
+            official_queries_path=completion_artifacts["official_queries"],
+            citation_ledger_path=completion_artifacts["citation_ledger"],
+            output_path=output_dir / "pending-search-completion.json",
+        )
+        require(pending_completion["status"] == "incomplete", "pending screening decisions closed the search gate")
+        require(not pending_completion["gates"]["all_candidates_screened"], "pending screening was not exposed by gate metrics")
+        empty_citation_path = output_dir / "empty-citation-ledger.jsonl"
+        empty_citation_path.write_text("", encoding="utf-8")
+        missing_citation_completion = build_completion(
+            search_plan_path=completion_artifacts["search_plan"],
+            search_summary_path=completion_artifacts["search_summary"],
+            candidates_path=completion_artifacts["candidates"],
+            screening_path=completion_artifacts["screening_ledger"],
+            official_queries_path=completion_artifacts["official_queries"],
+            citation_ledger_path=empty_citation_path,
+            output_path=output_dir / "missing-citation-search-completion.json",
+        )
+        require(missing_citation_completion["status"] == "incomplete", "missing citation chasing closed the search gate")
+        require(not missing_citation_completion["gates"]["citation_chasing_complete"], "missing citation chasing was not exposed by gate metrics")
 
         duplicate_a = search_candidate(title="Synthetic structured radiology reporting study", published_date="2025", doi="10.1234/SYNTHETIC", pmid="123")
         duplicate_b = search_candidate(title="Synthetic structured radiology reporting study.", published_date="2025-02-01", doi="https://doi.org/10.1234/synthetic")
@@ -424,7 +608,44 @@ def main() -> int:
         require((search_output / "query-log.jsonl").exists(), "search executor did not write query audit log")
         require((search_output / "screening-ledger.csv").exists(), "search executor did not write screening ledger")
         require((search_output / "official-web-queries.jsonl").exists(), "search executor did not preserve official-site search work")
-        first_official = json.loads((search_output / "official-web-queries.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        initial_official_rows = [json.loads(line) for line in (search_output / "official-web-queries.jsonl").read_text(encoding="utf-8").splitlines()]
+        require(
+            len(initial_official_rows) == len(next(bucket for bucket in search_plan["buckets"] if bucket["bucket"] == "structured_template_evidence")["preferred_domains"]),
+            "official search matrix regressed to a domains x queries Cartesian product",
+        )
+        first_official = initial_official_rows[0]
+        with (search_output / "screening-ledger.csv").open(encoding="utf-8", newline="") as handle:
+            preserved_rows = list(csv.DictReader(handle))
+        preserved_rows[0].update({
+            "source_type_screen": "peer_reviewed_study", "authority_tier_screen": "F",
+            "current_status_screen": "unknown", "decision": "include",
+            "reviewer_notes": "preserve this completed decision",
+        })
+        with (search_output / "screening-ledger.csv").open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(preserved_rows[0]))
+            writer.writeheader()
+            writer.writerows(preserved_rows)
+        with mock.patch.object(search_sources_module, "query_backend", side_effect=AssertionError("cache miss")):
+            cached_summary = search_sources_module.execute(
+                search_plan,
+                search_output,
+                backends=["pubmed", "europe_pmc", "crossref"],
+                page_size=5,
+                max_pages=1,
+                max_queries_per_bucket=1,
+                email="",
+                selected_buckets=["structured_template_evidence"],
+            )
+        require(cached_summary["performance"]["cache_hits"] == 3, "search query cache did not resume all backend jobs")
+        with (search_output / "screening-ledger.csv").open(encoding="utf-8", newline="") as handle:
+            preserved_after_rerun = list(csv.DictReader(handle))
+        require(preserved_after_rerun[0]["decision"] == "include", "search rerun erased a completed screening decision")
+        changed_candidates = [json.loads(line) for line in (search_output / "candidates.deduplicated.jsonl").read_text(encoding="utf-8").splitlines()]
+        changed_candidates[0]["abstract"] = "Newly available abstract requiring a fresh screening decision."
+        search_sources_module.write_screening_ledger(search_output / "screening-ledger.csv", changed_candidates)
+        with (search_output / "screening-ledger.csv").open(encoding="utf-8", newline="") as handle:
+            changed_screening_rows = list(csv.DictReader(handle))
+        require(changed_screening_rows[0]["decision"] == "pending", "changed candidate metadata reused a stale screening decision")
         official_log = output_dir / "official-query-log.jsonl"
         official_log.write_text(json.dumps({
             "bucket": first_official["bucket"], "query": first_official["query"],
@@ -628,15 +849,60 @@ def main() -> int:
             template["quality"]["source_bucket_coverage"],
             template["evidence_claims"],
             reconciliation_plan,
+            source_selections=source_selections,
+            search_completion=search_completion,
+            search_candidates=search_candidates,
+            search_screening=read_screening(completion_artifacts["screening_ledger"]),
+            search_completion_sha256=file_sha256(completion_path),
         )
         require(compilation_report["all_claims_accounted_for"], "compiler lost Claim accounting")
         require(compilation_report["compiled_claims"] == len(template["evidence_claims"]), "compiler lost Claims")
         require(validate_template(compiled_template, output_dir)["valid"], "compiled template was invalid")
+        require(
+            validate_template(compiled_template, output_dir, release=True, search_completion_path=completion_path)["valid"],
+            "compiled template failed release search gate",
+        )
+        require(
+            not validate_template(template, output_dir, release=True)["valid"],
+            "fixture without complete search evidence passed release gate",
+        )
+        escalated_sources = copy.deepcopy(template["sources"])
+        escalated_sources[0]["authority_tier"] = "A"
+        try:
+            compile_template(
+                request,
+                escalated_sources,
+                template["source_artifacts"],
+                template["quality"]["source_bucket_coverage"],
+                template["evidence_claims"],
+                reconciliation_plan,
+                source_selections=source_selections,
+                search_completion=search_completion,
+                search_candidates=search_candidates,
+                search_screening=read_screening(completion_artifacts["screening_ledger"]),
+                search_completion_sha256=file_sha256(completion_path),
+            )
+        except ValueError as exc:
+            require("hashed screening classification" in str(exc), "source authority escalation failed for the wrong reason")
+        else:
+            raise AssertionError("source authority tier was escalated after hashed screening")
 
         omitted_plan = copy.deepcopy(reconciliation_plan)
         omitted_plan["fields"] = omitted_plan["fields"][:-1]
         try:
-            compile_template(request, template["sources"], template["source_artifacts"], template["quality"]["source_bucket_coverage"], template["evidence_claims"], omitted_plan)
+            compile_template(
+                request,
+                template["sources"],
+                template["source_artifacts"],
+                template["quality"]["source_bucket_coverage"],
+                template["evidence_claims"],
+                omitted_plan,
+                source_selections=source_selections,
+                search_completion=search_completion,
+                search_candidates=search_candidates,
+                search_screening=read_screening(completion_artifacts["screening_ledger"]),
+                search_completion_sha256=file_sha256(completion_path),
+            )
         except ValueError as exc:
             require("silently omitted claims" in str(exc), "compiler failed for the wrong omission reason")
         else:
@@ -646,7 +912,19 @@ def main() -> int:
         claims_path = output_dir / "claims.jsonl"
         plan_path = output_dir / "reconciliation-plan.json"
         compiled_output = output_dir / "compiled-template.yaml"
-        source_index_path.write_text(yaml.safe_dump({"sources": template["sources"], "source_artifacts": template["source_artifacts"], "source_bucket_coverage": template["quality"]["source_bucket_coverage"]}, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        source_index_path.write_text(yaml.safe_dump({"sources": template["sources"], "source_artifacts": template["source_artifacts"], "source_selections": source_selections, "source_bucket_coverage": template["quality"]["source_bucket_coverage"]}, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        source_pack_audit = audit_source_pack(source_index_path)
+        require(source_pack_audit["valid"], "canonical source index failed source-pack audit: " + str(source_pack_audit["errors"]))
+        bad_source_index = load_data(source_index_path)
+        bad_source_index["source_artifacts"][0]["sha256"] = "0" * 64
+        bad_source_index_path = output_dir / "bad-source-index.yaml"
+        bad_source_index_path.write_text(yaml.safe_dump(bad_source_index, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        bad_source_pack_audit = audit_source_pack(bad_source_index_path)
+        require(
+            not bad_source_pack_audit["valid"]
+            and any("SHA-256 mismatch" in message for message in bad_source_pack_audit["errors"]),
+            "canonical source-index audit did not reject an artifact hash mismatch",
+        )
         claims_path.write_text("".join(json.dumps(claim, ensure_ascii=False) + "\n" for claim in template["evidence_claims"]), encoding="utf-8")
         plan_path.write_text(json.dumps(reconciliation_plan, ensure_ascii=False, indent=2), encoding="utf-8")
         compiler_run = subprocess.run([
@@ -654,12 +932,31 @@ def main() -> int:
             str(SKILL_ROOT / "scripts" / "compile_evidence_template.py"),
             "--request", str(request_path),
             "--source-index", str(source_index_path),
+            "--search-completion", str(completion_path),
             "--claims", str(claims_path),
             "--plan", str(plan_path),
             "--output", str(compiled_output),
         ], check=False, capture_output=True, text=True)
         require(compiler_run.returncode == 0, "compiler CLI failed: " + compiler_run.stderr)
         require(validate_template(load_data(compiled_output), output_dir)["valid"], "compiler CLI output was invalid")
+
+        incomplete_completion = copy.deepcopy(search_completion)
+        incomplete_completion["status"] = "incomplete"
+        incomplete_completion["gates"]["citation_chasing_complete"] = False
+        incomplete_completion["errors"] = ["synthetic missing citation chasing"]
+        incomplete_path = output_dir / "incomplete-search-completion.json"
+        write_json(incomplete_path, incomplete_completion)
+        blocked_compiler = subprocess.run([
+            sys.executable,
+            str(SKILL_ROOT / "scripts" / "compile_evidence_template.py"),
+            "--request", str(request_path),
+            "--source-index", str(source_index_path),
+            "--search-completion", str(incomplete_path),
+            "--claims", str(claims_path),
+            "--plan", str(plan_path),
+            "--output", str(output_dir / "blocked-template.yaml"),
+        ], check=False, capture_output=True, text=True)
+        require(blocked_compiler.returncode != 0, "compiler accepted incomplete search completion")
 
         class CrossBatchNormalizationRuntime:
             def call_json(self, task, system_prompt, user_prompt, **kwargs):
@@ -700,12 +997,87 @@ def main() -> int:
         mock_config_path = output_dir / "llm-config.yaml"
         mock_config_path.write_text(yaml.safe_dump(mock_config, allow_unicode=True, sort_keys=False), encoding="utf-8")
         runtime = LLMRuntime(mock_config_path)
+        agent_search_task = output_dir / "agent-search-planning-task.json"
+        agent_base_plan = output_dir / "agent-search-plan.base.json"
+        agent_prepare = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "expand_search_plan.py"), str(request_path),
+            "--prepare-only", str(agent_search_task), "--output", str(agent_base_plan),
+        ], check=False, capture_output=True, text=True)
+        require(agent_prepare.returncode == 0 and agent_search_task.exists(), "agent-default search planning task export failed")
+        agent_response_path = output_dir / "agent-search-planning-response.json"
+        write_json(agent_response_path, {
+            "scenario_synonyms": [], "candidate_authorities": [], "bucket_expansions": [],
+            "exclusion_terms": [], "unresolved_questions": [],
+        })
+        agent_plan_path = output_dir / "agent-search-plan.json"
+        agent_apply = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "expand_search_plan.py"), str(request_path),
+            "--expansion-json", str(agent_response_path), "--output", str(agent_plan_path),
+        ], check=False, capture_output=True, text=True)
+        require(agent_apply.returncode == 0, "agent-default search planning response import failed")
+        agent_plan = load_data(agent_plan_path)
+        require(agent_plan["plan_version"] == "2.1" and agent_plan["llm_expansion"]["provider"] == "agent_default", "agent-default search expansion lost provenance")
         extraction_prompt = get_prompt("evidence_extraction")
         require(get_prompt("search_planning")["version"] == "search-planning-v2", "old database-aware search prompt loaded")
         require(extraction_prompt["version"] == "evidence-extraction-v3", "old evidence prompt loaded")
         require(get_prompt("evidence_coverage_audit")["version"] == "evidence-coverage-audit-v2", "old coverage prompt loaded")
         require(get_prompt("evidence_reconciliation")["version"] == "evidence-reconciliation-v2", "old reconciliation prompt loaded")
         require("EXAMPLE 2" in extraction_prompt.get("few_shot_examples", ""), "evidence few-shot missing")
+        require(get_prompt("candidate_screening")["version"] == "candidate-screening-v1", "candidate screening prompt missing")
+
+        screening_plan_path = output_dir / "screening-plan.json"
+        write_json(screening_plan_path, search_plan)
+        import_only_output = output_dir / "import-only-search"
+        import_only_run = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "search_sources.py"),
+            str(screening_plan_path), "--output-dir", str(import_only_output),
+            "--import-only", "--buckets", "structured_template_evidence",
+        ], check=False, capture_output=True, text=True)
+        require(import_only_run.returncode == 0, "search import-only CLI attempted a required backend call")
+        import_only_summary = load_data(import_only_output / "search-summary.json")
+        require(import_only_summary["performance"]["network_query_jobs"] == 0, "import-only search reported network jobs")
+        screening_run = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "screen_candidates.py"),
+            "--candidates", str(search_output / "candidates.deduplicated.jsonl"),
+            "--search-plan", str(screening_plan_path),
+            "--screening-ledger", str(search_output / "screening-ledger.csv"),
+            "--llm-config", str(mock_config_path), "--rescreen", "--batch-size", "1",
+            "--max-workers", "2",
+        ], check=False, capture_output=True, text=True)
+        require(screening_run.returncode == 0, "batched screening CLI failed: " + screening_run.stdout + screening_run.stderr)
+        with (search_output / "screening-ledger.csv").open(encoding="utf-8", newline="") as handle:
+            screened_rows = list(csv.DictReader(handle))
+        require(all(row["decision"] == "include" for row in screened_rows), "batched screening left a candidate unresolved")
+        screening_cached = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "screen_candidates.py"),
+            "--candidates", str(search_output / "candidates.deduplicated.jsonl"),
+            "--search-plan", str(screening_plan_path),
+            "--screening-ledger", str(search_output / "screening-ledger.csv"),
+            "--llm-config", str(mock_config_path), "--rescreen", "--batch-size", "1",
+        ], check=False, capture_output=True, text=True)
+        require(screening_cached.returncode == 0, "cached screening rerun failed")
+        screening_performance = json.loads((search_output / "screening-performance.json").read_text(encoding="utf-8"))
+        require(screening_performance["cache_hits"] == 1, "candidate screening cache did not resume completed work")
+
+        extraction_chunks_path = output_dir / "parallel-extraction.chunks.jsonl"
+        extraction_chunks_path.write_text("".join(json.dumps({
+            "chunk_id": f"parallel.chunk.{index}", "source_id": "parallel.source",
+            "artifact_id": "parallel.artifact", "locator": f"page {index}",
+            "content_type": "text", "content": f"Synthetic source chunk {index}.",
+        }) + "\n" for index in range(1, 3)), encoding="utf-8")
+        extraction_output = output_dir / "parallel.claims.jsonl"
+        extraction_command = [
+            sys.executable, str(SKILL_ROOT / "scripts" / "extract_evidence.py"),
+            str(extraction_chunks_path), "--request", str(request_path),
+            "--llm-config", str(mock_config_path), "--coverage-audit", "--verify",
+            "--max-workers", "2", "--output", str(extraction_output),
+        ]
+        extraction_first = subprocess.run(extraction_command, check=False, capture_output=True, text=True)
+        require(extraction_first.returncode == 0, "parallel evidence extraction failed: " + extraction_first.stdout + extraction_first.stderr)
+        extraction_second = subprocess.run(extraction_command, check=False, capture_output=True, text=True)
+        require(extraction_second.returncode == 0, "cached evidence extraction failed")
+        extraction_performance = json.loads((output_dir / "parallel.claims.performance.json").read_text(encoding="utf-8"))
+        require(extraction_performance["cache_hits"] == 2, "evidence extraction cache did not resume every chunk")
 
         claim_chunk = {"chunk_id": "test.chunk.1", "source_id": "test.source", "artifact_id": "test.artifact", "locator": "test page 1", "content_type": "text", "content": "Synthetic field one and field two."}
         base_claim = {"claim_id": "test.chunk.1.original", "source_id": "test.source", "artifact_id": "test.artifact", "chunk_id": "test.chunk.1", "locator": "test page 1", **{key: value for key, value in raw_claim("original", "combined_field").items() if key not in {"local_claim_id", "supporting_excerpt"}}, "evidence_excerpt": "combined field", "review_status": "unreviewed"}
@@ -788,7 +1160,8 @@ def main() -> int:
 
     print(
         "PASS: generated synthetic request/schema/rendering, 9 guarded search buckets, multi-backend discovery/deduplication, interview, "
-        "source/condition/cycle/artifact gates, evidence verification and coverage, deterministic compiler "
+        "source/condition/cycle/artifact gates, hashed search completion with full screening and citation chasing, "
+        "canonical source selection, evidence verification and coverage, deterministic compiler "
         "Claim accounting, schema-2-only atomic granularity/type/value/unit/hierarchy gates, "
         "traceable doctor HTML, permission-gated preflight, PHI privacy gate, and "
         "globally normalized merge-group corpus induction"

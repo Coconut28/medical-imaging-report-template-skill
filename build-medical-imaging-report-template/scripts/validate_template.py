@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from _common import load_data, schema_errors, write_json
+from finalize_search import sha256 as search_artifact_sha256
+from finalize_search import validate_completion_file
 
 
 REFERENCE = r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+"
@@ -248,7 +250,13 @@ def schema_failure_granularity_diagnostics(data: Dict[str, Any]) -> Tuple[Dict[s
         return {}, [f"granularity diagnostics unavailable until schema errors are fixed: {exc}"]
 
 
-def validate_template(data: Dict[str, Any], base_dir: Optional[Path] = None) -> Dict[str, Any]:
+def validate_template(
+    data: Dict[str, Any],
+    base_dir: Optional[Path] = None,
+    *,
+    release: bool = False,
+    search_completion_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     errors = schema_errors(data, "canonical-template.schema.json")
     warnings: List[str] = []
     metrics: Dict[str, Any] = {}
@@ -612,6 +620,28 @@ def validate_template(data: Dict[str, Any], base_dir: Optional[Path] = None) -> 
             f"{declared_unresolved}, counted {counted_unresolved}"
         )
 
+    search_completion = data["quality"]["search_completion"]
+    completion_status = search_completion["status"]
+    if completion_status == "complete":
+        if search_completion["screened_candidates"] != search_completion["unique_candidates"]:
+            errors.append("quality.search_completion: screened candidate count must equal unique candidate count")
+        if search_completion["citation_seeds_completed"] != search_completion["required_citation_seeds"]:
+            errors.append("quality.search_completion: citation chasing is incomplete")
+    if release and active_core:
+        if completion_status != "complete":
+            errors.append("release gate: templates with clinical_core fields require complete evidence search")
+        elif search_completion_path is None:
+            errors.append("release gate: --search-completion is required to verify the hashed search evidence")
+        else:
+            completion_validation = validate_completion_file(search_completion_path, require_complete=True)
+            if not completion_validation["valid"]:
+                errors.extend(
+                    "release gate search completion: " + message
+                    for message in completion_validation["errors"]
+                )
+            elif search_artifact_sha256(search_completion_path) != search_completion.get("completion_sha256"):
+                errors.append("release gate: template search-completion hash does not match supplied artifact")
+
     metrics.update(
         {
             "sections": len(data["sections"]),
@@ -638,6 +668,7 @@ def validate_template(data: Dict[str, Any], base_dir: Optional[Path] = None) -> 
             "compound_leaf_fields": sum(bool(compound_leaf_reasons(field)) for field in fields),
             "unresolved_conflicts": counted_unresolved,
             "languages": languages,
+            "search_completion_status": completion_status,
         }
     )
     return {"valid": not errors, "errors": errors, "warnings": warnings, "metrics": metrics}
@@ -647,10 +678,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("template", type=Path)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--release", action="store_true", help="Apply package release gates, including hashed search completion.")
+    parser.add_argument("--search-completion", type=Path, help="Search-completion artifact required by --release for clinical-core templates.")
     args = parser.parse_args()
 
     try:
-        result = validate_template(load_data(args.template), args.template.resolve().parent)
+        result = validate_template(
+            load_data(args.template),
+            args.template.resolve().parent,
+            release=args.release,
+            search_completion_path=args.search_completion,
+        )
     except Exception as exc:
         result = {"valid": False, "errors": [str(exc)], "warnings": [], "metrics": {}}
 

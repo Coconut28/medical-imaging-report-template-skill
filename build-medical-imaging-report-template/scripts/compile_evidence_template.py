@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import yaml
 
 from _common import load_data, schema_errors, write_json
+from finalize_search import read_screening, sha256, validate_completion_file
 from llm_runtime import LLMRuntime
 from prompt_pack import get_prompt
 from validate_request import validate_request
@@ -131,14 +133,17 @@ def source_refs_for_claims(claims: Sequence[Dict[str, Any]]) -> List[Dict[str, A
     return refs
 
 
-def load_source_index(path: Path, output_parent: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str]]:
+def load_source_index(path: Path, output_parent: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str], List[Dict[str, str]]]:
     data = load_data(path)
     sources = data.get("sources")
     artifacts = data.get("source_artifacts")
+    selections = data.get("source_selections")
     if not isinstance(sources, list) or not sources:
         raise ValueError("source index requires a non-empty sources array in canonical source format")
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("source index requires a non-empty source_artifacts array")
+    if not isinstance(selections, list) or not selections:
+        raise ValueError("source index requires a non-empty source_selections array")
     normalized_artifacts = []
     for artifact in artifacts:
         item = dict(artifact)
@@ -150,7 +155,78 @@ def load_source_index(path: Path, output_parent: Path) -> Tuple[List[Dict[str, A
     coverage = data.get("source_bucket_coverage") or {"evidence_compilation": "covered"}
     if not isinstance(coverage, dict) or not coverage:
         raise ValueError("source_bucket_coverage must be a non-empty object when supplied")
-    return sources, normalized_artifacts, coverage
+    return sources, normalized_artifacts, coverage, selections
+
+
+def normalized_title(value: Any) -> str:
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return " ".join("".join(character if character.isalnum() else " " for character in text).split())
+
+
+def normalized_doi(value: Any) -> str:
+    text = str(value or "").strip().casefold()
+    text = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", text)
+    return re.sub(r"^doi:\s*", "", text).rstrip(" .")
+
+
+def validate_source_selections(
+    sources: Sequence[Dict[str, Any]],
+    selections: Sequence[Dict[str, Any]],
+    completion: Dict[str, Any],
+    candidates: Sequence[Dict[str, Any]],
+    screening_rows: Sequence[Dict[str, Any]],
+) -> None:
+    if completion.get("status") != "complete":
+        raise ValueError("evidence compilation requires complete search completion")
+    source_ids = {str(source.get("source_id", "")) for source in sources}
+    selection_ids = [str(item.get("source_id", "")) for item in selections]
+    if repeated := duplicates(selection_ids):
+        raise ValueError("duplicate source selections: " + ", ".join(sorted(repeated)))
+    if set(selection_ids) != source_ids:
+        missing = sorted(source_ids - set(selection_ids))
+        unknown = sorted(set(selection_ids) - source_ids)
+        details = []
+        if missing:
+            details.append("missing=" + ",".join(missing))
+        if unknown:
+            details.append("unknown=" + ",".join(unknown))
+        raise ValueError("source selections must map every source exactly once: " + "; ".join(details))
+    included = set(completion.get("included_candidate_ids", []))
+    candidate_by_id = {str(item.get("candidate_id", "")): item for item in candidates}
+    screening_by_id = {str(item.get("candidate_id", "")): item for item in screening_rows}
+    source_by_id = {str(source["source_id"]): source for source in sources}
+    for selection in selections:
+        source_id = str(selection.get("source_id", ""))
+        candidate_id = str(selection.get("candidate_id", ""))
+        if not str(selection.get("selection_reason", "")).strip():
+            raise ValueError(f"source selection {source_id}: selection_reason is required")
+        if candidate_id not in included:
+            raise ValueError(f"source selection {source_id}: candidate {candidate_id} was not included by screening")
+        candidate = candidate_by_id.get(candidate_id)
+        if not candidate:
+            raise ValueError(f"source selection {source_id}: candidate {candidate_id} is absent from the hashed candidate pool")
+        source = source_by_id[source_id]
+        screening = screening_by_id.get(candidate_id)
+        if not screening or str(screening.get("decision", "")).strip().lower() != "include":
+            raise ValueError(f"source selection {source_id}: candidate {candidate_id} lacks a hashed include decision")
+        for source_key, screening_key in (
+            ("source_type", "source_type_screen"),
+            ("authority_tier", "authority_tier_screen"),
+            ("status", "current_status_screen"),
+        ):
+            if str(source.get(source_key, "")).strip().casefold() != str(screening.get(screening_key, "")).strip().casefold():
+                raise ValueError(
+                    f"source selection {source_id}: {source_key} does not match hashed screening classification"
+                )
+        source_doi, candidate_doi = normalized_doi(source.get("doi")), normalized_doi(candidate.get("doi"))
+        if source_doi and candidate_doi:
+            matches = source_doi == candidate_doi
+        else:
+            source_title = normalized_title(source.get("title"))
+            candidate_title = normalized_title(candidate.get("title"))
+            matches = bool(source_title) and source_title == candidate_title
+        if not matches:
+            raise ValueError(f"source selection {source_id}: source metadata does not match candidate {candidate_id}")
 
 
 def validate_plan(plan: Dict[str, Any]) -> None:
@@ -206,8 +282,21 @@ def compile_template(
     source_bucket_coverage: Dict[str, str],
     claims: List[Dict[str, Any]],
     plan: Dict[str, Any],
+    *,
+    source_selections: Sequence[Dict[str, Any]],
+    search_completion: Dict[str, Any],
+    search_candidates: Sequence[Dict[str, Any]],
+    search_screening: Sequence[Dict[str, Any]],
+    search_completion_sha256: str,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     validate_plan(plan)
+    validate_source_selections(
+        sources,
+        source_selections,
+        search_completion,
+        search_candidates,
+        search_screening,
+    )
     repeated = duplicates(str(claim.get("claim_id", "")) for claim in claims)
     if repeated:
         raise ValueError("duplicate input claim IDs: " + ", ".join(sorted(repeated)))
@@ -366,6 +455,17 @@ def compile_template(
         "conflicts": canonical_conflicts,
         "quality": {
             "source_bucket_coverage": source_bucket_coverage,
+            "search_completion": {
+                "status": "complete",
+                "completion_version": search_completion["completion_version"],
+                "generated_at": search_completion["generated_at"],
+                "completion_sha256": search_completion_sha256,
+                "unique_candidates": search_completion["metrics"]["unique_candidates"],
+                "screened_candidates": search_completion["metrics"]["screened_candidates"],
+                "included_candidates": search_completion["metrics"]["included_candidates"],
+                "required_citation_seeds": search_completion["metrics"]["required_citation_seeds"],
+                "citation_seeds_completed": search_completion["metrics"]["citation_seeds_completed"],
+            },
             "unresolved_conflicts": unresolved,
             "validation_status": "draft",
             "clinical_review": {"required": True, "status": "pending"},
@@ -384,6 +484,8 @@ def compile_template(
         "unresolved_conflicts": unresolved,
         "all_claims_accounted_for": True,
         "dropped_claim_details": plan["dropped_claims"],
+        "search_completion_sha256": search_completion_sha256,
+        "selected_sources": len(source_selections),
     }
     return template, report
 
@@ -419,6 +521,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--source-index", type=Path, required=True)
+    parser.add_argument("--search-completion", type=Path, required=True)
     parser.add_argument("--claims", type=Path, nargs="+", required=True)
     route = parser.add_mutually_exclusive_group(required=True)
     route.add_argument("--plan", type=Path)
@@ -435,14 +538,34 @@ def main() -> int:
         if not request_validation["valid"]:
             raise ValueError("request validation failed: " + "; ".join(request_validation["errors"]))
         claims = read_jsonl(args.claims)
-        sources, artifacts, coverage = load_source_index(args.source_index, args.output.parent)
+        completion_validation = validate_completion_file(args.search_completion, require_complete=True)
+        if not completion_validation["valid"]:
+            raise ValueError("invalid search completion: " + "; ".join(completion_validation["errors"]))
+        completion = completion_validation["data"]
+        candidates_path = completion_validation["artifact_paths"]["candidates"]
+        screening_path = completion_validation["artifact_paths"]["screening_ledger"]
+        search_candidates = read_jsonl([candidates_path])
+        search_screening = read_screening(screening_path)
+        sources, artifacts, coverage, source_selections = load_source_index(args.source_index, args.output.parent)
         if args.plan:
             plan = load_data(args.plan)
         else:
             plan = generate_plan(request, sources, claims, LLMRuntime(args.llm_config), args.max_claims)
             plan_path = args.plan_out or args.output.with_name("reconciliation-plan.json")
             write_json(plan_path, plan)
-        template, compilation_report = compile_template(request, sources, artifacts, coverage, claims, plan)
+        template, compilation_report = compile_template(
+            request,
+            sources,
+            artifacts,
+            coverage,
+            claims,
+            plan,
+            source_selections=source_selections,
+            search_completion=completion,
+            search_candidates=search_candidates,
+            search_screening=search_screening,
+            search_completion_sha256=sha256(args.search_completion),
+        )
         validation = validate_template(template, args.output.resolve().parent)
         if not validation["valid"]:
             raise ValueError("compiled canonical template failed validation: " + "; ".join(validation["errors"]))

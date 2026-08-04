@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/build-medical-imaging-report-template/search-completion.schema.json",
+  "title": "Auditable evidence-search completion record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "completion_version",
+    "status",
+    "generated_at",
+    "artifacts",
+    "metrics",
+    "gates",
+    "included_candidate_ids",
+    "required_citation_seed_ids",
+    "citation_discovered_candidate_ids",
+    "errors"
+  ],
+  "$defs": {
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    }
+  },
+  "properties": {
+    "completion_version": {"const": "1.0"},
+    "status": {"enum": ["complete", "incomplete"]},
+    "generated_at": {"type": "string", "format": "date-time"},
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "search_plan",
+        "search_summary",
+        "candidates",
+        "screening_ledger",
+        "official_queries",
+        "citation_ledger"
+      ],
+      "properties": {
+        "search_plan": {"$ref": "#/$defs/artifact"},
+        "search_summary": {"$ref": "#/$defs/artifact"},
+        "candidates": {"$ref": "#/$defs/artifact"},
+        "screening_ledger": {"$ref": "#/$defs/artifact"},
+        "official_queries": {"$ref": "#/$defs/artifact"},
+        "citation_ledger": {"$ref": "#/$defs/artifact"}
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "unique_candidates",
+        "screened_candidates",
+        "included_candidates",
+        "excluded_candidates",
+        "official_queries",
+        "required_citation_seeds",
+        "citation_seeds_completed",
+        "citation_discoveries"
+      ],
+      "properties": {
+        "unique_candidates": {"type": "integer", "minimum": 0},
+        "screened_candidates": {"type": "integer", "minimum": 0},
+        "included_candidates": {"type": "integer", "minimum": 0},
+        "excluded_candidates": {"type": "integer", "minimum": 0},
+        "official_queries": {"type": "integer", "minimum": 0},
+        "required_citation_seeds": {"type": "integer", "minimum": 0},
+        "citation_seeds_completed": {"type": "integer", "minimum": 0},
+        "citation_discoveries": {"type": "integer", "minimum": 0}
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "all_bucket_discovery_targets_met",
+        "all_candidates_screened",
+        "included_candidates_classified",
+        "official_queries_complete",
+        "citation_chasing_complete",
+        "citation_discoveries_screened"
+      ],
+      "properties": {
+        "all_bucket_discovery_targets_met": {"type": "boolean"},
+        "all_candidates_screened": {"type": "boolean"},
+        "included_candidates_classified": {"type": "boolean"},
+        "official_queries_complete": {"type": "boolean"},
+        "citation_chasing_complete": {"type": "boolean"},
+        "citation_discoveries_screened": {"type": "boolean"}
+      }
+    },
+    "included_candidate_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^candidate_[a-f0-9]{16}$"}
+    },
+    "required_citation_seed_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^candidate_[a-f0-9]{16}$"}
+    },
+    "citation_discovered_candidate_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^candidate_[a-f0-9]{16}$"}
+    },
+    "errors": {"type": "array", "items": {"type": "string", "minLength": 1}}
+  }
+}

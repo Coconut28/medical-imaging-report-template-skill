@@ -7,6 +7,9 @@ tasks:
   search_planning:
     provider: openai
     model: gpt-5.2
+  candidate_screening:
+    provider: google_gemini
+    model: gemini-3.6-flash
   evidence_extraction:
     provider: anthropic
     model: claude-sonnet-5

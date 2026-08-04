@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import threading
+import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Tuple
 
@@ -273,6 +277,56 @@ def write_jsonl(path: Path, rows: Iterable[Dict[str, Any]]) -> None:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def cache_fingerprint(
+    runtime: LLMRuntime,
+    request: Dict[str, Any],
+    chunk: Dict[str, Any],
+    *,
+    coverage_audit: bool,
+    verify: bool,
+) -> str:
+    tasks = ["evidence_extraction"]
+    if coverage_audit:
+        tasks.append("evidence_coverage_audit")
+    if verify:
+        tasks.append("evidence_verification")
+    routes = {}
+    prompts = {}
+    for task in tasks:
+        route = runtime.route(task)
+        routes[task] = {
+            key: route.get(key)
+            for key in ("provider_name", "model", "protocol", "base_url")
+        }
+        prompt = get_prompt(task)
+        prompts[task] = {
+            "pack_version": prompt.get("pack_version"),
+            "version": prompt.get("version"),
+            "system": prompt.get("system"),
+            "output_contract": prompt.get("output_contract"),
+        }
+    payload = {
+        "cache_version": "1.0",
+        "request": request,
+        "chunk": chunk,
+        "coverage_audit": coverage_audit,
+        "verify": verify,
+        "routes": routes,
+        "generation": runtime.config.get("generation", {}),
+        "prompts": prompts,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def write_cache(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{threading.get_ident()}.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("chunks", type=Path)
@@ -282,23 +336,111 @@ def main() -> int:
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--coverage-audit", action="store_true")
     parser.add_argument("--coverage-ledger", type=Path)
+    parser.add_argument("--max-workers", type=int, default=4, help="Concurrent chunks; each chunk retains extraction -> audit -> verification order.")
+    parser.add_argument("--cache-dir", type=Path, help="Persistent per-chunk cache; default is OUTPUT_PARENT/.evidence-cache.")
+    parser.add_argument("--no-cache", action="store_true")
+    parser.add_argument("--refresh-cache", action="store_true")
+    parser.add_argument("--performance-report", type=Path)
     args = parser.parse_args()
+    if not 1 <= args.max_workers <= 32:
+        parser.error("--max-workers must be between 1 and 32")
+    started = time.monotonic()
     chunks = read_jsonl(args.chunks)
     request = load_data(args.request)
     runtime = LLMRuntime(args.llm_config)
-    all_claims = []
-    coverage_ledgers = []
-    for chunk in chunks:
+    cache_dir = args.cache_dir or args.output.parent / ".evidence-cache"
+
+    def process_chunk(index: int, chunk: Dict[str, Any]) -> Dict[str, Any]:
+        chunk_started = time.monotonic()
+        fingerprint = cache_fingerprint(
+            runtime, request, chunk,
+            coverage_audit=args.coverage_audit,
+            verify=args.verify,
+        )
+        cache_path = cache_dir / f"{fingerprint}.json"
+        if not args.no_cache and not args.refresh_cache and cache_path.is_file():
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("fingerprint") == fingerprint:
+                return {
+                    "index": index,
+                    "chunk_id": chunk["chunk_id"],
+                    "claims": cached.get("claims", []),
+                    "coverage_ledger": cached.get("coverage_ledger"),
+                    "cache_hit": True,
+                    "elapsed_seconds": round(time.monotonic() - chunk_started, 3),
+                }
         claims = extract_chunk(runtime, request, chunk)
+        ledger = None
         if args.coverage_audit:
             claims, ledger = audit_chunk_coverage(runtime, chunk, claims)
-            coverage_ledgers.append(ledger)
-        all_claims.extend(verify_chunk(runtime, chunk, claims) if args.verify else claims)
+        claims = verify_chunk(runtime, chunk, claims) if args.verify else claims
+        if not args.no_cache:
+            write_cache(cache_path, {
+                "cache_version": "1.0",
+                "fingerprint": fingerprint,
+                "chunk_id": chunk["chunk_id"],
+                "claims": claims,
+                "coverage_ledger": ledger,
+            })
+        return {
+            "index": index,
+            "chunk_id": chunk["chunk_id"],
+            "claims": claims,
+            "coverage_ledger": ledger,
+            "cache_hit": False,
+            "elapsed_seconds": round(time.monotonic() - chunk_started, 3),
+        }
+
+    results: List[Dict[str, Any]] = []
+    if chunks:
+        with ThreadPoolExecutor(max_workers=min(args.max_workers, len(chunks))) as executor:
+            futures = {
+                executor.submit(process_chunk, index, chunk): chunk["chunk_id"]
+                for index, chunk in enumerate(chunks)
+            }
+            progress_interval = max(1, len(futures) // 20)
+            for completed, future in enumerate(as_completed(futures), start=1):
+                result = future.result()
+                results.append(result)
+                if completed == 1 or completed == len(futures) or completed % progress_interval == 0:
+                    cache_label = "cache" if result["cache_hit"] else "model"
+                    print(
+                        f"EVIDENCE progress {completed}/{len(futures)} {result['chunk_id']} [{cache_label}]",
+                        flush=True,
+                    )
+    results.sort(key=lambda item: item["index"])
+    all_claims = [claim for result in results for claim in result["claims"]]
+    coverage_ledgers = [
+        result["coverage_ledger"]
+        for result in results
+        if result.get("coverage_ledger") is not None
+    ]
     write_jsonl(args.output, all_claims)
     if args.coverage_audit:
         ledger_path = args.coverage_ledger or args.output.with_name(args.output.stem + ".coverage.jsonl")
         write_jsonl(ledger_path, coverage_ledgers)
-    print(f"PASS: wrote {len(all_claims)} atomic claims from {len(chunks)} chunks")
+    performance_path = args.performance_report or args.output.with_name(args.output.stem + ".performance.json")
+    performance = {
+        "performance_version": "1.0",
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "chunks": len(chunks),
+        "claims": len(all_claims),
+        "cache_hits": sum(bool(result["cache_hit"]) for result in results),
+        "model_processed_chunks": sum(not bool(result["cache_hit"]) for result in results),
+        "max_workers": args.max_workers,
+        "coverage_audit": args.coverage_audit,
+        "verification": args.verify,
+        "chunk_elapsed_seconds": {
+            result["chunk_id"]: result["elapsed_seconds"] for result in results
+        },
+    }
+    performance_path.parent.mkdir(parents=True, exist_ok=True)
+    performance_path.write_text(json.dumps(performance, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"PASS: wrote {len(all_claims)} atomic claims from {len(chunks)} chunks "
+        f"in {performance['elapsed_seconds']}s ({performance['cache_hits']} cache hits)",
+        flush=True,
+    )
     return 0
 
 
