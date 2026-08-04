@@ -110,7 +110,7 @@ python scripts/configure_llm.py set-task llm-config.yaml --task search_planning 
 python scripts/configure_llm.py set-task llm-config.yaml --task evidence_extraction --provider google_gemini --model gemini-3.6-flash
 ```
 
-Available task routes are `search_planning`, `candidate_screening`, `evidence_extraction`, `evidence_coverage_audit`, `evidence_verification`, `evidence_reconciliation`, `observation_extraction`, `concept_normalization`, and `global_concept_normalization`. Provider/model/prompt versions and hashes are logged; prompt and response text are not logged by default. A remote provider may receive public sources and, by default, only de-identified clinical text. Identifiable clinical text is blocked unless policy is deliberately changed; prefer Ollama or vLLM for local PHI.
+Available task routes are `search_planning`, `candidate_screening`, `evidence_extraction`, `evidence_coverage_audit`, `evidence_verification`, `claim_consolidation`, `evidence_reconciliation`, `observation_extraction`, `concept_normalization`, and `global_concept_normalization`. Provider/model/prompt versions and hashes are logged; prompt and response text are not logged by default. A remote provider may receive public sources and, by default, only de-identified clinical text. Identifiable clinical text is blocked unless policy is deliberately changed; prefer Ollama or vLLM for local PHI.
 
 Read `assets/provider-registry.yaml`, `assets/llm-config.example.yaml`, and `assets/prompt-pack.yaml` when adding a provider or changing an extraction contract.
 
@@ -212,17 +212,61 @@ Do not merge sources during extraction. Distinguish explicit requirements from m
 
 For complex anatomy, compile a recursive tree: anatomical system → structure → assessment → source-specific measurements or abnormality facets. Child keys are not limited to a universal list: include size, shape, content, signal, extent, composition, relationship, function, flow, enhancement, or any more specific key only when evidence or corpus observations support it. If a source says only “if abnormal, describe,” create an open conditional detail field rather than inventing facets. Convert supported conditions into executable `activation_rules`. Split measurements into value, unit, method, reference curve, context variable, and percentile only where the evidence supports each component.
 
-The exact versioned prompts are in `assets/prompt-pack.yaml`; they are not hidden in a model. Convert a saved PDF/Markdown/text artifact into located chunks, then extract and optionally independently verify claims:
+The exact versioned prompts are in `assets/prompt-pack.yaml`; they are not hidden in a model. Convert a saved PDF/Markdown/text artifact into located chunks, then extract, audit source-unit coverage, and independently verify Claims:
 
 ```bash
 python scripts/prepare_document.py sources/scenario/primary/source.pdf \
   --source-id source_id --artifact-id artifact_id --output work/source.chunks.jsonl
 python scripts/extract_evidence.py work/source.chunks.jsonl --request request.yaml \
   --llm-config llm-config.yaml --coverage-audit --verify \
-  --max-workers 4 --output work/source.claims.jsonl
+  --max-workers 4 --output work/source.claims.jsonl \
+  --completion work/source.extraction-completion.json
 ```
 
 The extractor sees one located chunk plus the scenario, two boundary-focused few-shot examples, and a JSON contract. It cannot use outside knowledge, must emit one claim per independently verifiable requirement, and marks every claim `explicit` or `inferred`. A second coverage pass inventories headings, rows, checkbox groups, units, laterality, qualifiers, conditions, footnotes, and exclusions; it writes a `*.coverage.jsonl` ledger and proposes only uncovered claims. The verifier then sees the original chunk again and can accept, revise, split, or reject. Each chunk retains this extraction -> coverage -> verification order, while independent chunks run concurrently. Successful chunk results are content-, prompt-, route-, and configuration-addressed under `.evidence-cache`; reruns resume completed chunks and write `*.performance.json`. Use `--refresh-cache` after changing source interpretation deliberately. These atomic claims are inputs to reconciliation, not automatic clinical truth.
+
+For `agent_default`, never hand-write Claims directly. Export one isolated, fingerprinted task per located chunk, give each manifest to a fresh host worker with no conversation history, save one response object per task in JSONL, then import it through the same normalization, coverage, verification, and completion gates:
+
+```bash
+python scripts/extract_evidence.py work/source.chunks.jsonl --request request.yaml \
+  --prepare-only work/source.extraction-tasks.jsonl \
+  --agent-model-id <exact-host-model-id> --coverage-audit --verify \
+  --output work/source.claims.jsonl
+python scripts/extract_evidence.py work/source.chunks.jsonl --request request.yaml \
+  --responses-jsonl work/source.extraction-responses.jsonl \
+  --agent-model-id <same-host-model-id> --coverage-audit --verify \
+  --output work/source.claims.jsonl \
+  --completion work/source.extraction-completion.json
+```
+
+Each exported task contains the exact prompts, contracts, source chunk, isolation policy, fingerprints, and a concrete JSON response example. Import rejects missing chunks, stale prompt/model/chunk fingerprints, malformed claims, incomplete coverage, unreviewed claims, and any retained source that produced zero Claims. Keep the generated `*.coverage.jsonl`, `*.performance.json`, and `*.extraction-completion.json`; compilation and release validation require them. If a fully audited retained source has no reportable content, remove it from `source-index.yaml` and rerun `finalize_search.py` rather than fabricating a Claim.
+
+After every retained source has a complete extraction artifact, consolidate synonymous cross-source Claims before tree planning. Raw Claims remain immutable. The consolidator performs safe exact grouping in code, then sends only ambiguous path/field-related semantic blocks to isolated LLM batches. A canonical Claim group may unite sources only when the atomic concept, data type, requiredness, scope, laterality, unit/value semantics, method, threshold, and activation condition are compatible. Conflicting or scope-dependent assertions remain separate groups linked by a conflict/variant record:
+
+```bash
+python scripts/consolidate_claims.py \
+  --claims work/source-a.claims.jsonl work/source-b.claims.jsonl \
+  --request request.yaml --llm-config llm-config.yaml \
+  --batch-size 32 --max-workers 4 \
+  --output work/canonical-claim-groups.jsonl
+```
+
+For `agent_default`, export isolated batches, give each manifest to a fresh worker with no conversation history, save one response object per batch, and import the fingerprinted responses:
+
+```bash
+python scripts/consolidate_claims.py \
+  --claims work/source-a.claims.jsonl work/source-b.claims.jsonl \
+  --request request.yaml --prepare-only work/claim-consolidation-tasks.jsonl \
+  --agent-model-id <exact-host-model-id> \
+  --output work/canonical-claim-groups.jsonl
+python scripts/consolidate_claims.py \
+  --claims work/source-a.claims.jsonl work/source-b.claims.jsonl \
+  --request request.yaml --responses-jsonl work/claim-consolidation-responses.jsonl \
+  --agent-model-id <same-host-model-id> \
+  --output work/canonical-claim-groups.jsonl
+```
+
+Keep `canonical-claim-groups.claim-map.jsonl`, `canonical-claim-groups.conflicts.jsonl`, and `canonical-claim-groups.completion.json`. The completion artifact binds every raw Claim file, the semantic prompt/model fingerprint, the source-union groups, conflicts, and the one-to-one raw-Claim mapping. Never delete or overwrite the source-specific Claim files after consolidation.
 
 ### 5. Induce candidates from a local report corpus when available
 
@@ -248,15 +292,33 @@ python scripts/compile_evidence_template.py \
   --request request.yaml \
   --source-index sources/scenario/source-index.yaml \
   --search-completion sources/scenario/search/search-completion.json \
-  --claims work/source.claims.jsonl \
+  --claims work/source-a.claims.jsonl work/source-b.claims.jsonl \
+  --extraction-completion work/source-a.extraction-completion.json work/source-b.extraction-completion.json \
+  --claim-groups work/canonical-claim-groups.jsonl \
+  --claim-conflicts work/canonical-claim-groups.conflicts.jsonl \
+  --claim-consolidation-completion work/canonical-claim-groups.completion.json \
   --llm-config llm-config.yaml \
+  --tree-plan-out tree-plan.json \
   --plan-out reconciliation-plan.json \
   --output template.yaml
 ```
 
-For `agent_default`, apply the `evidence_reconciliation` prompt contract in `assets/prompt-pack.yaml`, save `reconciliation-plan.json`, and rerun the compiler with `--plan reconciliation-plan.json`. The compiler must account for every input Claim as compiled, conflict-related, or explicitly dropped. It constructs the field tree, provenance links, activation rules, conflicts, evidence ledger, and quality counts in code and validates the final template against `references/canonical-template.schema.json`.
+The reconciliation model receives only a compact manifest of canonical Claim-group IDs, types, path hints, short definitions, scope/condition keys, and conflict links. It returns a flat `tree-plan.json` containing sections, structural nodes, parent IDs, and exactly one primary placement for every canonical Claim group. It does not repeat source metadata, excerpts, units, value sets, thresholds, or measurement methods. Code then retrieves full group/raw-Claim information by ID, expands every group back to all source-specific Claim IDs, hydrates the existing reconciliation plan, and compiles the canonical template.
 
-Compilation is incomplete if a verified `search-completion.json`, canonical `source_artifacts`, `source_selections`, atomic Claim semantics, `reconciliation-plan.json`, or `compilation-report.json` is absent. The compiler rejects incomplete or hash-mismatched search evidence and sources that do not map to screened-in candidates. Do not replace a failed compiler run with model-authored YAML. The release validator rejects schema 1.0, untyped containers, choices without value sets, quantities without measurement metadata/units, compound free-text leaves, atomic Claims mapped only to grouping parents, and multiple atomic candidate identities merged into one leaf.
+For `agent_default`, first export one isolated tree-planning task, have a fresh host worker return only the supplied tree-plan contract, then import it with the same model ID:
+
+```bash
+python scripts/compile_evidence_template.py <same evidence inputs as above, without --llm-config> \
+  --prepare-only work/tree-planning-task.json \
+  --agent-model-id <exact-host-model-id> --output template.yaml
+python scripts/compile_evidence_template.py <same evidence inputs> \
+  --tree-plan tree-plan.json --agent-model-id <same-host-model-id> \
+  --plan-out reconciliation-plan.json --output template.yaml
+```
+
+The tree-plan fingerprint changes with the prompt, exact model identity, request, canonical Claim groups, or conflict ledger. The compiler rejects stale plans. The legacy reviewed `--plan reconciliation-plan.json` route remains available for compatibility, but new builds use the consolidated Claim-group/tree-plan route. The compiler still accounts for every raw Claim and constructs the final provenance links, activation rules, conflicts, evidence ledger, and quality counts in code.
+
+Compilation is incomplete if verified search and extraction completion artifacts, canonical `source_artifacts`, `source_selections`, atomic Claim semantics, `reconciliation-plan.json`, or `compilation-report.json` are absent. The compiler rejects incomplete or hash-mismatched search/extraction evidence, retained sources with zero extracted Claims or no field/field-conflict contribution, dropped atomic report-content Claims, and compatible multi-source Claims that do not share a leaf. Do not replace a failed compiler run with model-authored YAML. The release validator rejects schema 1.0, untyped containers, choices without value sets, quantities without measurement metadata/units, compound or unsupported narrative free-text leaves, atomic Claims mapped only to grouping parents, and multiple atomic candidate identities merged into one leaf.
 
 Use these required usage classes:
 
@@ -272,10 +334,12 @@ Run:
 
 ```bash
 python scripts/validate_template.py template.yaml --report validation-report.json
-python scripts/render_template.py template.yaml --output-dir rendered
+python scripts/render_template.py template.yaml --output-dir rendered \
+  --search-completion sources/<scenario>/search/search-completion.json
 python scripts/audit_source_pack.py sources/<scenario>/source-index.yaml
 python scripts/validate_template.py template.yaml --release \
   --search-completion sources/<scenario>/search/search-completion.json \
+  --extraction-completion work/source.extraction-completion.json \
   --report release-validation-report.json
 python scripts/self_test.py
 ```
@@ -288,7 +352,8 @@ The renderer must produce:
 - one report template Markdown file per language;
 - `field-dictionary.csv`;
 - `evidence-matrix.csv`.
-- `doctor-report-template.html`, a clinician-facing static template preview with a language selector, realistic form controls, explicit record-state selectors, and expandable field-level evidence traces.
+- `doctor-report-template.html`, a print-first A4 clinician report preview with a language selector, realistic form controls, explicit record-state selectors, and a clickable information/source panel on every field;
+- `search-results.html`, a filterable audit view of candidate literature, screening decisions, retained sources, bucket coverage, official-Web queries, and citation chasing, rendered only from the verified search-completion artifacts.
 
 For schema 2.0 it also renders nested depth, parent ID, anatomy path, laterality, and atomic claim IDs into the field dictionary/evidence matrix.
 
@@ -299,6 +364,9 @@ Read `references/validation-rubric.md`. Do not call the package complete unless:
 - schema and semantic validation pass;
 - hashed search completion is `complete`, every candidate has a final screening decision, official queries are complete, and every required seed has backward/forward citation chasing;
 - schema version is exactly 2.0 and both saved source artifacts and atomic evidence Claims are non-empty;
+- every retained source has a complete hashed extraction ledger, at least one reviewed Claim, and at least one Claim used by a field or its conflict record;
+- every raw Claim is mapped exactly once by a complete Claim-consolidation ledger, and every canonical Claim group is placed exactly once in the reviewed tree plan;
+- every verified atomic report-content Claim is compiled to a typed leaf; none is discarded to reduce field count;
 - `atomic_leaf_coverage` is 1.0 and `compound_leaf_fields` is 0;
 - all clinical-core source references resolve;
 - bilingual labels cover all fields when bilingual output is requested;
@@ -320,6 +388,14 @@ Use this layout:
 ├── search/discovery/candidates.deduplicated.pre-cap.jsonl
 ├── search/discovery/screening-performance.json
 ├── source-index.yaml
+├── work/source.claims.jsonl
+├── work/source.coverage.jsonl
+├── work/source.extraction-completion.json
+├── work/canonical-claim-groups.jsonl
+├── work/canonical-claim-groups.claim-map.jsonl
+├── work/canonical-claim-groups.conflicts.jsonl
+├── work/canonical-claim-groups.completion.json
+├── tree-plan.json
 ├── reconciliation-plan.json
 ├── compilation-report.json
 ├── template.yaml
@@ -330,7 +406,8 @@ Use this layout:
 │   ├── report-template.zh-CN.md
 │   ├── field-dictionary.csv
 │   ├── evidence-matrix.csv
-│   └── doctor-report-template.html
+│   ├── doctor-report-template.html
+│   └── search-results.html
 └── work/*.performance.json plus source files, source index, and evidence cards
 ```
 

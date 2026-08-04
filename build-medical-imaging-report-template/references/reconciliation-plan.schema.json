@@ -77,7 +77,7 @@
           "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"},
           "section_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
           "parent_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"},
-          "claim_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+          "claim_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
           "labels": {"$ref": "#/$defs/localizedText"},
           "definition": {"$ref": "#/$defs/localizedText"},
           "data_type": {"enum": ["string", "text", "integer", "decimal", "boolean", "date", "datetime", "code", "quantity", "choice", "multichoice", "object", "array"]},

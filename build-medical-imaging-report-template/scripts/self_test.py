@@ -20,10 +20,18 @@ import yaml
 from _common import SKILL_ROOT, load_data, write_json
 from audit_source_pack import audit as audit_source_pack
 from build_search_plan import build_search_plan
-from compile_evidence_template import compile_template
+from compile_evidence_template import (
+    compile_template, expand_tree_plan, tree_run_fingerprint, validate_tree_plan,
+)
+from consolidate_claims import build_outputs as build_claim_groups
+from consolidate_claims import default_mapping as default_claim_mapping
+from consolidate_claims import make_representatives as make_claim_representatives
 from configure_llm import make_config
 from expand_search_plan import expand as expand_search_plan
 from extract_evidence import audit_chunk_coverage, verify_chunk
+from finalize_extraction import build_completion as build_extraction_completion
+from finalize_extraction import expected_run_fingerprint as extraction_run_fingerprint
+from finalize_extraction import validate_completion_file as validate_extraction_completion_file
 from finalize_search import build_completion, read_screening, sha256 as file_sha256, validate_completion_file
 from induce_corpus_graph import canonical_signature, conditional_edges, normalize_observations
 from interview import answer as answer_interview
@@ -269,7 +277,10 @@ def make_fixture(base_dir: Path) -> tuple[dict, dict]:
             "activation_condition": field.get("condition", ""),
             "dependencies": [],
             "exclusions": [],
-            "coverage_tags": ["field"],
+            "coverage_tags": [
+                "field",
+                *(["narrative"] if field_parts[-1] in {"indication", "summary"} else []),
+            ],
         })
     template = {
         "schema_version": "2.0",
@@ -474,6 +485,80 @@ def make_search_gate_fixture(base_dir: Path, search_plan: dict, template: dict) 
     return completion_path, completion, candidates, selections
 
 
+def make_extraction_gate_fixture(
+    base_dir: Path, request_path: Path, claims: list
+) -> tuple[Path, dict, list]:
+    chunk_id = "synthetic.standard.text.0001"
+    compiler_claims = []
+    for claim in claims:
+        row = copy.deepcopy(claim)
+        row["chunk_id"] = chunk_id
+        compiler_claims.append(row)
+    chunks_path = base_dir / "synthetic-extraction.chunks.jsonl"
+    claims_path = base_dir / "synthetic-extraction.claims.jsonl"
+    coverage_path = base_dir / "synthetic-extraction.coverage.jsonl"
+    performance_path = base_dir / "synthetic-extraction.performance.json"
+    completion_path = base_dir / "synthetic-extraction.extraction-completion.json"
+    chunks_path.write_text(json.dumps({
+        "chunk_id": chunk_id,
+        "source_id": "synthetic.standard",
+        "artifact_id": "synthetic.standard.card",
+        "locator": "synthetic unit",
+        "content_type": "text",
+        "content": "Synthetic source content for deterministic extraction-gate validation.",
+    }) + "\n", encoding="utf-8")
+    claims_path.write_text(
+        "".join(json.dumps(claim, ensure_ascii=False) + "\n" for claim in compiler_claims),
+        encoding="utf-8",
+    )
+    coverage_path.write_text(json.dumps({
+        "chunk_id": chunk_id,
+        "locator": "synthetic unit",
+        "coverage_units": [{
+            "unit_id": f"synthetic_unit_{index}",
+            "supporting_excerpt": "Synthetic source content",
+            "semantic_role": "field",
+            "covered_by": [claim["claim_id"]],
+            "decision": "covered",
+            "reason": "Synthetic deterministic coverage.",
+        } for index, claim in enumerate(compiler_claims, start=1)],
+        "coverage_complete": True,
+        "unresolved_ambiguities": [],
+        "claims_before": len(compiler_claims),
+        "claims_after": len(compiler_claims),
+    }) + "\n", encoding="utf-8")
+    extraction_identity = {"provider": "synthetic", "model": "deterministic"}
+    write_json(performance_path, {
+        "performance_version": "1.0",
+        "coverage_audit": True,
+        "verification": True,
+        "extraction_run_fingerprint": extraction_run_fingerprint(
+            load_data(request_path), extraction_identity, coverage_audit=True, verification=True
+        ),
+        "model_identity": extraction_identity,
+        "execution_mode": "provider",
+    })
+    completion = build_extraction_completion(
+        chunks_path=chunks_path,
+        request_path=request_path,
+        claims_path=claims_path,
+        coverage_path=coverage_path,
+        performance_path=performance_path,
+        output_path=completion_path,
+    )
+    write_json(completion_path, completion)
+    summary = {
+        "status": "complete",
+        "completion_sha256s": [file_sha256(completion_path)],
+        "completion_files": 1,
+        "sources": 1,
+        "sources_with_claims": 1,
+        "claims": len(compiler_claims),
+        "reviewed_claims": len(compiler_claims),
+    }
+    return completion_path, summary, compiler_claims
+
+
 def raw_claim(local_claim_id: str, candidate_field: str) -> dict:
     return {
         "local_claim_id": local_claim_id,
@@ -560,6 +645,13 @@ def main() -> int:
                 f"{bucket['bucket']} official matrix omitted a query family",
             )
         completion_path, search_completion, search_candidates, source_selections = make_search_gate_fixture(output_dir, search_plan, template)
+        extraction_completion_path, extraction_completion_summary, compiler_claims = make_extraction_gate_fixture(
+            output_dir, request_path, template["evidence_claims"]
+        )
+        require(
+            validate_extraction_completion_file(extraction_completion_path)["valid"],
+            "valid extraction-completion fixture was rejected",
+        )
         completion_validation = validate_completion_file(completion_path)
         require(completion_validation["valid"], "valid search-completion fixture was rejected: " + str(completion_validation["errors"]))
         require(search_completion["status"] == "complete", "search-completion fixture did not close every gate")
@@ -982,6 +1074,45 @@ def main() -> int:
         status_field["evidence_claim_refs"].append(second_claim["claim_id"])
         require(not validate_template(merged_identities, output_dir)["valid"], "multiple atomic identities merged into one leaf")
 
+        multi_claim_field = copy.deepcopy(template)
+        summary_field = field_by_id(multi_claim_field, "impression.summary")
+        summary_claim = next(
+            claim for claim in multi_claim_field["evidence_claims"]
+            if claim["claim_id"] == summary_field["evidence_claim_refs"][0]
+        )
+        corroborating_claim = copy.deepcopy(summary_claim)
+        corroborating_claim["claim_id"] = "claim.impression.summary.corroborating"
+        multi_claim_field["evidence_claims"].append(corroborating_claim)
+        summary_field["evidence_claim_refs"].append(corroborating_claim["claim_id"])
+        multi_claim_result = validate_template(multi_claim_field, output_dir)
+        require(multi_claim_result["valid"], "one field could not retain multiple compatible Claims")
+        require(multi_claim_result["metrics"]["multi_claim_fields"] >= 1, "multi-Claim fields were not exposed in metrics")
+
+        narrative_escape = copy.deepcopy(template)
+        narrative_field = field_by_id(narrative_escape, "impression.summary")
+        narrative_claim = next(
+            claim for claim in narrative_escape["evidence_claims"]
+            if claim["claim_id"] == narrative_field["evidence_claim_refs"][0]
+        )
+        narrative_claim["coverage_tags"] = ["field"]
+        require(not validate_template(narrative_escape, output_dir)["valid"], "untagged narrative free text bypassed granularity gates")
+
+        zero_claim_source = copy.deepcopy(template)
+        unused_source = copy.deepcopy(zero_claim_source["sources"][0])
+        unused_source["source_id"] = "synthetic.unused"
+        unused_source["title"] = "Synthetic unused retained source"
+        zero_claim_source["sources"].append(unused_source)
+        unused_artifact = copy.deepcopy(zero_claim_source["source_artifacts"][0])
+        unused_artifact["artifact_id"] = "synthetic.unused.card"
+        unused_artifact["source_id"] = "synthetic.unused"
+        zero_claim_source["source_artifacts"].append(unused_artifact)
+        zero_claim_result = validate_template(zero_claim_source, output_dir)
+        require(
+            not zero_claim_result["valid"]
+            and any("zero evidence claims" in message for message in zero_claim_result["errors"]),
+            "retained source with zero Claims passed validation",
+        )
+
         parent_only_atomic_claim = copy.deepcopy(template)
         brain_field = field_by_id(parent_only_atomic_claim, "anatomy.brain")
         value_claim = next(
@@ -1003,13 +1134,18 @@ def main() -> int:
         require(not conditional_edges(equal_support_fields, ["r1", "r2", "r3", "r4"], condition_args), "equal-support fields produced arbitrary conditions")
 
         rendered_dir = output_dir / "rendered"
-        render_result = render_package(template, rendered_dir)
-        expected = {"template.json", "validation-report.json", "report-template.en.md", "report-template.zh-CN.md", "field-dictionary.csv", "evidence-matrix.csv", "doctor-report-template.html"}
+        render_result = render_package(template, rendered_dir, search_completion=completion_path)
+        expected = {"template.json", "validation-report.json", "report-template.en.md", "report-template.zh-CN.md", "field-dictionary.csv", "evidence-matrix.csv", "doctor-report-template.html", "search-results.html"}
         require(expected == {path.name for path in rendered_dir.iterdir()}, "rendered files differ")
         require(render_result["fields"] == len(template["evidence_claims"]), "rendered field count differs")
         doctor_html = (rendered_dir / "doctor-report-template.html").read_text(encoding="utf-8")
         require("evidence-trace" in doctor_html, "doctor HTML lost evidence trace")
         require("language-select" in doctor_html, "doctor HTML lost language selector")
+        require("field-detail-trigger" in doctor_html and "field-information" in doctor_html, "doctor HTML fields are not clickable information/source controls")
+        require("@page{size:A4" in doctor_html and "Songti SC" in doctor_html, "doctor HTML lost print-first report styling")
+        search_html = (rendered_dir / "search-results.html").read_text(encoding="utf-8")
+        require("Evidence search results" in search_html and "result-query" in search_html, "search results HTML lost summary or filtering")
+        require(search_candidates[0]["candidate_id"] in search_html, "search results HTML omitted a candidate")
 
         reconciliation_plan = {
             "plan_version": "1.0",
@@ -1029,19 +1165,24 @@ def main() -> int:
             template["sources"],
             template["source_artifacts"],
             template["quality"]["source_bucket_coverage"],
-            template["evidence_claims"],
+            compiler_claims,
             reconciliation_plan,
             source_selections=source_selections,
             search_completion=search_completion,
             search_candidates=search_candidates,
             search_screening=read_screening(completion_artifacts["screening_ledger"]),
             search_completion_sha256=file_sha256(completion_path),
+            extraction_completion=extraction_completion_summary,
         )
         require(compilation_report["all_claims_accounted_for"], "compiler lost Claim accounting")
         require(compilation_report["compiled_claims"] == len(template["evidence_claims"]), "compiler lost Claims")
         require(validate_template(compiled_template, output_dir)["valid"], "compiled template was invalid")
         require(
-            validate_template(compiled_template, output_dir, release=True, search_completion_path=completion_path)["valid"],
+            validate_template(
+                compiled_template, output_dir, release=True,
+                search_completion_path=completion_path,
+                extraction_completion_paths=[extraction_completion_path],
+            )["valid"],
             "compiled template failed release search gate",
         )
         require(
@@ -1056,13 +1197,14 @@ def main() -> int:
                 escalated_sources,
                 template["source_artifacts"],
                 template["quality"]["source_bucket_coverage"],
-                template["evidence_claims"],
+                compiler_claims,
                 reconciliation_plan,
                 source_selections=source_selections,
                 search_completion=search_completion,
                 search_candidates=search_candidates,
                 search_screening=read_screening(completion_artifacts["screening_ledger"]),
                 search_completion_sha256=file_sha256(completion_path),
+                extraction_completion=extraction_completion_summary,
             )
         except ValueError as exc:
             require("hashed screening classification" in str(exc), "source authority escalation failed for the wrong reason")
@@ -1077,21 +1219,48 @@ def main() -> int:
                 template["sources"],
                 template["source_artifacts"],
                 template["quality"]["source_bucket_coverage"],
-                template["evidence_claims"],
+                compiler_claims,
                 omitted_plan,
                 source_selections=source_selections,
                 search_completion=search_completion,
                 search_candidates=search_candidates,
                 search_screening=read_screening(completion_artifacts["screening_ledger"]),
                 search_completion_sha256=file_sha256(completion_path),
+                extraction_completion=extraction_completion_summary,
             )
         except ValueError as exc:
             require("silently omitted claims" in str(exc), "compiler failed for the wrong omission reason")
         else:
             raise AssertionError("compiler accepted a silently omitted Claim")
 
+        dropped_atomic_plan = copy.deepcopy(reconciliation_plan)
+        dropped_field = dropped_atomic_plan["fields"].pop()
+        dropped_atomic_plan["dropped_claims"] = [
+            {"claim_id": claim_id, "reason": "Synthetic attempt to suppress report content."}
+            for claim_id in dropped_field["claim_ids"]
+        ]
+        try:
+            compile_template(
+                request,
+                template["sources"],
+                template["source_artifacts"],
+                template["quality"]["source_bucket_coverage"],
+                compiler_claims,
+                dropped_atomic_plan,
+                source_selections=source_selections,
+                search_completion=search_completion,
+                search_candidates=search_candidates,
+                search_screening=read_screening(completion_artifacts["screening_ledger"]),
+                search_completion_sha256=file_sha256(completion_path),
+                extraction_completion=extraction_completion_summary,
+            )
+        except ValueError as exc:
+            require("atomic report-content claims cannot be dropped" in str(exc), "atomic drop failed for the wrong reason")
+        else:
+            raise AssertionError("compiler allowed an atomic report-content Claim to be dropped")
+
         source_index_path = output_dir / "source-index.yaml"
-        claims_path = output_dir / "claims.jsonl"
+        claims_path = validate_extraction_completion_file(extraction_completion_path)["artifact_paths"]["claims"]
         plan_path = output_dir / "reconciliation-plan.json"
         compiled_output = output_dir / "compiled-template.yaml"
         source_index_path.write_text(yaml.safe_dump({"sources": template["sources"], "source_artifacts": template["source_artifacts"], "source_selections": source_selections, "source_bucket_coverage": template["quality"]["source_bucket_coverage"]}, allow_unicode=True, sort_keys=False), encoding="utf-8")
@@ -1107,7 +1276,6 @@ def main() -> int:
             and any("SHA-256 mismatch" in message for message in bad_source_pack_audit["errors"]),
             "canonical source-index audit did not reject an artifact hash mismatch",
         )
-        claims_path.write_text("".join(json.dumps(claim, ensure_ascii=False) + "\n" for claim in template["evidence_claims"]), encoding="utf-8")
         plan_path.write_text(json.dumps(reconciliation_plan, ensure_ascii=False, indent=2), encoding="utf-8")
         compiler_run = subprocess.run([
             sys.executable,
@@ -1116,6 +1284,7 @@ def main() -> int:
             "--source-index", str(source_index_path),
             "--search-completion", str(completion_path),
             "--claims", str(claims_path),
+            "--extraction-completion", str(extraction_completion_path),
             "--plan", str(plan_path),
             "--output", str(compiled_output),
         ], check=False, capture_output=True, text=True)
@@ -1135,6 +1304,7 @@ def main() -> int:
             "--source-index", str(source_index_path),
             "--search-completion", str(incomplete_path),
             "--claims", str(claims_path),
+            "--extraction-completion", str(extraction_completion_path),
             "--plan", str(plan_path),
             "--output", str(output_dir / "blocked-template.yaml"),
         ], check=False, capture_output=True, text=True)
@@ -1179,6 +1349,85 @@ def main() -> int:
         mock_config_path = output_dir / "llm-config.yaml"
         mock_config_path.write_text(yaml.safe_dump(mock_config, allow_unicode=True, sort_keys=False), encoding="utf-8")
         runtime = LLMRuntime(mock_config_path)
+
+        scalar_claim = copy.deepcopy(next(
+            claim for claim in compiler_claims
+            if claim.get("data_type") not in {"object", "array", "unknown", "choice", "multichoice", "quantity"}
+        ))
+        duplicate_claim = copy.deepcopy(scalar_claim)
+        duplicate_claim.update({
+            "claim_id": scalar_claim["claim_id"] + ".corroborating",
+            "source_id": "synthetic.corroborating",
+            "artifact_id": "synthetic.corroborating.card",
+            "locator": "synthetic corroborating unit",
+        })
+        duplicate_representatives = make_claim_representatives([scalar_claim, duplicate_claim])
+        duplicate_mappings = [default_claim_mapping(row) for row in duplicate_representatives]
+        duplicate_groups, duplicate_map, duplicate_conflicts = build_claim_groups(
+            [scalar_claim, duplicate_claim], duplicate_representatives, duplicate_mappings,
+        )
+        require(len(duplicate_groups) == 1, "strictly equivalent cross-source Claims were not consolidated")
+        require(duplicate_groups[0]["source_ids"] == ["synthetic.corroborating", "synthetic.standard"], "Claim consolidation lost source union")
+        require(len(duplicate_map) == 2 and not duplicate_conflicts, "Claim consolidation lost raw Claim mapping")
+
+        tree_representatives = make_claim_representatives([scalar_claim])
+        tree_mappings = [default_claim_mapping(row) for row in tree_representatives]
+        tree_groups, _, tree_conflicts = build_claim_groups([scalar_claim], tree_representatives, tree_mappings)
+        tree_identity = {"provider": "mock", "model": "tree-v1"}
+        tree_fingerprint = tree_run_fingerprint(request, tree_groups, tree_conflicts, tree_identity)
+        scalar_group_id = tree_groups[0]["canonical_claim_id"]
+        synthetic_tree_plan = {
+            "tree_plan_run_fingerprint": tree_fingerprint,
+            "tree_version": "1.0",
+            "template_title": localized("Synthetic compact tree", "合成紧凑树"),
+            "sections": [{"id": "findings", "order": 1, "labels": localized("Findings", "影像所见")}],
+            "nodes": [
+                {
+                    "node_id": "findings.synthetic", "section_id": "findings", "parent_id": None,
+                    "node_kind": "object", "labels": localized("Synthetic", "合成"), "claim_group_ids": [],
+                },
+                {
+                    "node_id": "findings.synthetic.atomic_field", "section_id": "findings",
+                    "parent_id": "findings.synthetic", "node_kind": "leaf",
+                    "labels": localized("Atomic field", "原子字段"), "claim_group_ids": [scalar_group_id],
+                },
+            ],
+            "conflict_placements": [], "unplaced_claim_group_ids": [],
+        }
+        validate_tree_plan(synthetic_tree_plan, tree_groups, tree_conflicts, request, tree_fingerprint)
+        expanded_tree_plan = expand_tree_plan(
+            synthetic_tree_plan, tree_groups, tree_conflicts, [scalar_claim], template["sources"], request,
+        )
+        require(expanded_tree_plan["fields"][0]["claim_ids"] == [], "evidence-free structural node was not preserved")
+        require(expanded_tree_plan["fields"][1]["claim_ids"] == [scalar_claim["claim_id"]], "tree expansion lost raw Claim provenance")
+
+        consolidated_groups_path = output_dir / "canonical-claim-groups.jsonl"
+        raw_claims_path = validate_extraction_completion_file(extraction_completion_path)["artifact_paths"]["claims"]
+        consolidate_run = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "consolidate_claims.py"),
+            "--claims", str(raw_claims_path), "--request", str(request_path),
+            "--llm-config", str(mock_config_path), "--output", str(consolidated_groups_path),
+        ], check=False, capture_output=True, text=True)
+        require(consolidate_run.returncode == 0, "Claim consolidation CLI failed: " + consolidate_run.stdout + consolidate_run.stderr)
+        consolidated_completion_path = output_dir / "canonical-claim-groups.completion.json"
+        consolidated_conflicts_path = output_dir / "canonical-claim-groups.conflicts.jsonl"
+        require(consolidated_groups_path.exists() and consolidated_completion_path.exists(), "Claim consolidation artifacts were not written")
+        tree_task_path = output_dir / "tree-planning-task.json"
+        prepare_tree_run = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "compile_evidence_template.py"),
+            "--request", str(request_path), "--source-index", str(completion_artifacts["source_index"]),
+            "--search-completion", str(completion_path), "--claims", str(raw_claims_path),
+            "--extraction-completion", str(extraction_completion_path),
+            "--claim-groups", str(consolidated_groups_path),
+            "--claim-conflicts", str(consolidated_conflicts_path),
+            "--claim-consolidation-completion", str(consolidated_completion_path),
+            "--prepare-only", str(tree_task_path), "--agent-model-id", "synthetic-tree-agent-v1",
+            "--output", str(output_dir / "unused-tree-template.yaml"),
+        ], check=False, capture_output=True, text=True)
+        require(prepare_tree_run.returncode == 0 and tree_task_path.exists(), "isolated tree-planning task export failed: " + prepare_tree_run.stdout + prepare_tree_run.stderr)
+        tree_task = load_data(tree_task_path)
+        require(tree_task["isolation"]["fresh_context_required"], "tree-planning task was not isolated")
+        require("COMPACT_CANONICAL_CLAIM_GROUPS_JSON" in tree_task["user_prompt"], "tree-planning task did not use compact Claim groups")
         agent_search_task = output_dir / "agent-search-planning-task.json"
         agent_base_plan = output_dir / "agent-search-plan.base.json"
         agent_prepare = subprocess.run([
@@ -1201,9 +1450,10 @@ def main() -> int:
         require(agent_plan["plan_version"] == "2.2" and agent_plan["llm_expansion"]["provider"] == "agent_default", "agent-default search expansion lost provenance")
         extraction_prompt = get_prompt("evidence_extraction")
         require(get_prompt("search_planning")["version"] == "search-planning-v2", "old database-aware search prompt loaded")
-        require(extraction_prompt["version"] == "evidence-extraction-v3", "old evidence prompt loaded")
-        require(get_prompt("evidence_coverage_audit")["version"] == "evidence-coverage-audit-v2", "old coverage prompt loaded")
-        require(get_prompt("evidence_reconciliation")["version"] == "evidence-reconciliation-v2", "old reconciliation prompt loaded")
+        require(extraction_prompt["version"] == "evidence-extraction-v4", "old evidence prompt loaded")
+        require(get_prompt("evidence_coverage_audit")["version"] == "evidence-coverage-audit-v3", "old coverage prompt loaded")
+        require(get_prompt("claim_consolidation")["version"] == "claim-consolidation-v1", "Claim consolidation prompt missing")
+        require(get_prompt("evidence_reconciliation")["version"] == "evidence-reconciliation-v4", "compact tree reconciliation prompt missing")
         require("EXAMPLE 2" in extraction_prompt.get("few_shot_examples", ""), "evidence few-shot missing")
         screening_prompt = get_prompt("candidate_screening")
         require(screening_prompt["version"] == "candidate-screening-v2", "single-pass candidate screening prompt missing")
@@ -1378,6 +1628,66 @@ def main() -> int:
         require(extraction_second.returncode == 0, "cached evidence extraction failed")
         extraction_performance = json.loads((output_dir / "parallel.claims.performance.json").read_text(encoding="utf-8"))
         require(extraction_performance["cache_hits"] == 2, "evidence extraction cache did not resume every chunk")
+        require(
+            validate_extraction_completion_file(output_dir / "parallel.claims.extraction-completion.json")["valid"],
+            "provider extraction did not create a valid hashed completion artifact",
+        )
+
+        agent_extraction_tasks = output_dir / "agent-extraction-tasks.jsonl"
+        agent_extraction_output = output_dir / "agent.claims.jsonl"
+        agent_prepare_extraction = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "extract_evidence.py"),
+            str(extraction_chunks_path), "--request", str(request_path),
+            "--prepare-only", str(agent_extraction_tasks),
+            "--agent-model-id", "synthetic-agent-extractor-v1",
+            "--coverage-audit", "--verify", "--output", str(agent_extraction_output),
+        ], check=False, capture_output=True, text=True)
+        require(agent_prepare_extraction.returncode == 0, "agent-default evidence task export failed")
+        extraction_tasks = [json.loads(line) for line in agent_extraction_tasks.read_text(encoding="utf-8").splitlines()]
+        require(len(extraction_tasks) == 2, "agent-default extraction did not emit one task per chunk")
+        require(all(task["isolation"]["fresh_context_required"] for task in extraction_tasks), "agent extraction tasks were not isolated")
+        require(all("response_example" in task for task in extraction_tasks), "agent extraction task lacks JSON output example")
+        agent_extraction_responses = output_dir / "agent-extraction-responses.jsonl"
+        response_rows = []
+        for index, task in enumerate(extraction_tasks, start=1):
+            local_id = f"agent_field_{index}"
+            response_rows.append({
+                "extraction_run_fingerprint": task["extraction_run_fingerprint"],
+                "task_fingerprint": task["task_fingerprint"],
+                "chunk_id": task["chunk_id"],
+                "extraction": {"claims": [raw_claim(local_id, local_id)]},
+                "coverage_audit": {
+                    "coverage_units": [{"unit_id": f"unit_{index}", "decision": "covered", "covered_by": [local_id]}],
+                    "missing_claims": [], "coverage_complete": True, "unresolved_ambiguities": [],
+                },
+                "verification": {"decisions": [{
+                    "local_claim_id": local_id, "decision": "accept",
+                    "reason": "Synthetic host-Agent verification.", "revised_claim": {}, "split_claims": [],
+                }]},
+            })
+        agent_extraction_responses.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in response_rows), encoding="utf-8"
+        )
+        agent_import_extraction = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "extract_evidence.py"),
+            str(extraction_chunks_path), "--request", str(request_path),
+            "--responses-jsonl", str(agent_extraction_responses),
+            "--agent-model-id", "synthetic-agent-extractor-v1",
+            "--coverage-audit", "--verify", "--output", str(agent_extraction_output),
+        ], check=False, capture_output=True, text=True)
+        require(agent_import_extraction.returncode == 0, "agent-default evidence response import failed: " + agent_import_extraction.stdout + agent_import_extraction.stderr)
+        require(
+            validate_extraction_completion_file(output_dir / "agent.claims.extraction-completion.json")["valid"],
+            "agent-default extraction did not create a valid hashed completion artifact",
+        )
+        stale_agent_import = subprocess.run([
+            sys.executable, str(SKILL_ROOT / "scripts" / "extract_evidence.py"),
+            str(extraction_chunks_path), "--request", str(request_path),
+            "--responses-jsonl", str(agent_extraction_responses),
+            "--agent-model-id", "synthetic-agent-extractor-v2",
+            "--coverage-audit", "--verify", "--output", str(output_dir / "stale-agent.claims.jsonl"),
+        ], check=False, capture_output=True, text=True)
+        require(stale_agent_import.returncode != 0, "stale agent extraction responses bypassed the prompt/model fingerprint")
 
         claim_chunk = {"chunk_id": "test.chunk.1", "source_id": "test.source", "artifact_id": "test.artifact", "locator": "test page 1", "content_type": "text", "content": "Synthetic field one and field two."}
         base_claim = {"claim_id": "test.chunk.1.original", "source_id": "test.source", "artifact_id": "test.artifact", "chunk_id": "test.chunk.1", "locator": "test page 1", **{key: value for key, value in raw_claim("original", "combined_field").items() if key not in {"local_claim_id", "supporting_excerpt"}}, "evidence_excerpt": "combined field", "review_status": "unreviewed"}
@@ -1401,7 +1711,7 @@ def main() -> int:
 
         revised = verify_chunk(ProtectedRevisionRuntime(), claim_chunk, [copy.deepcopy(base_claim)])[0]
         require(revised["claim_id"] == base_claim["claim_id"] and revised["source_id"] == base_claim["source_id"] and revised["locator"] == base_claim["locator"], "verifier overwrote provenance")
-        _, coverage_ledger = audit_chunk_coverage(runtime, {"chunk_id": "test.chunk.1", "source_id": "test.source", "artifact_id": "test.artifact", "locator": "test page 1", "content_type": "text", "content": "Synthetic field: normal or abnormal."}, [])
+        _, coverage_ledger = audit_chunk_coverage(runtime, {"chunk_id": "test.chunk.1", "source_id": "test.source", "artifact_id": "test.artifact", "locator": "test page 1", "content_type": "text", "content": "Synthetic field: normal or abnormal."}, [copy.deepcopy(base_claim)])
         require(coverage_ledger["coverage_complete"], "coverage audit mock failed")
 
         expanded_plan = expand_search_plan(request, runtime)
@@ -1461,8 +1771,9 @@ def main() -> int:
     print(
         "PASS: generated synthetic request/schema/rendering, 9 guarded search buckets, capped rank-fused multi-backend discovery, PubMed abstract enrichment, interview, "
         "source/condition/cycle/artifact gates, isolated channel-separated single-pass screening with automatic policy invalidation, hashed search completion and citation chasing, "
-        "canonical source selection, evidence verification and coverage, deterministic compiler "
-        "Claim accounting, schema-2-only atomic granularity/type/value/unit/hierarchy gates, "
+        "canonical source selection, isolated provider/host evidence extraction with hashed completion, deterministic compiler "
+        "cross-source Claim consolidation with source-union/conflict preservation, compact all-group tree planning with deterministic hydration, "
+        "Claim/source utilization accounting, no-drop atomic content, multi-Claim fields, schema-2-only atomic granularity/type/value/unit/hierarchy gates, "
         "traceable doctor HTML, permission-gated preflight, PHI privacy gate, and "
         "globally normalized merge-group corpus induction"
     )

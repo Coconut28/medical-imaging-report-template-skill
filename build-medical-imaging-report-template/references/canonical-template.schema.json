@@ -326,6 +326,33 @@
             }
           ]
         },
+        "extraction_completion": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {
+            "status": {"enum": ["complete", "incomplete", "not_applicable"]},
+            "reason": {"type": "string", "minLength": 1},
+            "completion_sha256s": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+            },
+            "completion_files": {"type": "integer", "minimum": 1},
+            "sources": {"type": "integer", "minimum": 0},
+            "sources_with_claims": {"type": "integer", "minimum": 0},
+            "claims": {"type": "integer", "minimum": 0},
+            "reviewed_claims": {"type": "integer", "minimum": 0}
+          },
+          "allOf": [
+            {
+              "if": {"properties": {"status": {"const": "complete"}}},
+              "then": {"required": ["completion_sha256s", "completion_files", "sources", "sources_with_claims", "claims", "reviewed_claims"]},
+              "else": {"required": ["reason"]}
+            }
+          ]
+        },
         "unresolved_conflicts": {"type": "integer", "minimum": 0},
         "validation_status": {"enum": ["draft", "passed", "failed"]},
         "clinical_review": {

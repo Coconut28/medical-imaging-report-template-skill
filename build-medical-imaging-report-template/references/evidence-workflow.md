@@ -21,13 +21,17 @@ Schema 2.0 uses the equivalent canonical names `locator`, `target_ids`, `extract
 
 Use `extraction_status: inferred` only for a candidate research extension. Never promote an inferred claim directly to clinical core.
 
-## Deduplication
+Keep the generated chunk task/response JSONL, coverage ledger, performance report, and hashed extraction-completion artifact. Claims written outside the `extract_evidence.py` provider or prepare/import path are not eligible for compilation. A retained source with zero Claims is an extraction or source-selection failure, not successful evidence coverage.
 
-Merge candidate claims only after extraction. Consider two claims equivalent when they describe the same clinical concept, population, protocol, measurement method, and activation condition. Similar labels alone are insufficient.
+## Deduplication and canonical Claim groups
+
+Merge candidate Claims only after all source-specific extraction artifacts are complete. Keep raw Claims immutable. Perform exact normalization and grouping in code, then use isolated semantic batches only for ambiguous same-path candidates. Consider two Claims equivalent only when they describe the same atomic clinical concept, population, protocol, data/value semantics, laterality, measurement method, requiredness, threshold, and activation condition. Similar labels alone are insufficient.
+
+One canonical Claim group contains all compatible raw `member_claim_ids`, the union of `source_ids`, and a per-member source/artifact/locator support map. Different valid scopes or incompatible requiredness, units, value sets, thresholds, methods, or conditions remain separate groups under a shared concept/conflict relation. Never average or flatten them into one assertion. Generate canonical IDs in code from the normalized semantic identity; do not let a model renumber raw Claims.
 
 Retain:
 
-- one stable English field ID;
+- one stable English canonical Claim-group identity and later field ID;
 - alternate labels as localized synonyms;
 - all supporting source references;
 - the strongest requiredness compatible with the applicable scopes;
@@ -60,6 +64,8 @@ Never average thresholds or invent a compromise.
 ## Granularity and tree construction
 
 Use the smallest field that has one data type, one value constraint, and one activation rule. A single `abnormal_details` text box is not sufficient when a source enumerates size, location, morphology, signal, composition, extent, or adjacent-structure relationships.
+
+Allow narrative free text only when the source explicitly requires a narrative indication, impression, recommendation, or open conditional detail. Tag report-level narrative Claims as `narrative`; do not use that tag or a generic comments/summary field to absorb named structures, measurements, value sets, or facets. Preserve all compatible same-identity Claims from different sources on the same field.
 
 Compile in this order:
 

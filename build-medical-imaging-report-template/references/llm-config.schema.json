@@ -29,6 +29,7 @@
         "evidence_extraction": {"$ref": "#/$defs/route"},
         "evidence_coverage_audit": {"$ref": "#/$defs/route"},
         "evidence_verification": {"$ref": "#/$defs/route"},
+        "claim_consolidation": {"$ref": "#/$defs/route"},
         "evidence_reconciliation": {"$ref": "#/$defs/route"},
         "observation_extraction": {"$ref": "#/$defs/route"},
         "concept_normalization": {"$ref": "#/$defs/route"},
